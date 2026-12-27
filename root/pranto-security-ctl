@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# PRANTO://SEC — privileged security control helper.
+# Installed root-owned at /usr/local/sbin/pranto-security-ctl and reachable via a
+# narrow NOPASSWD sudoers rule. Every action is whitelisted; no user input is
+# ever evaluated as a command.
+set -uo pipefail
+umask 077
+
+STATE=/var/lib/pranto
+LOG=/var/log/pranto-security-ctl.log
+USB_CONF=/etc/usbguard/usbguard-daemon.conf
+USB_RULES=/etc/usbguard/rules.conf
+ROLLBACK_UNIT=pranto-usbguard-rollback
+INTEGRITY=$STATE/integrity.json
+BOOT_BACKUP_DIR=/var/backups/pranto
+
+mkdir -p "$STATE" "$BOOT_BACKUP_DIR"
+touch "$LOG"
+chmod 0600 "$LOG"
+
+log() { printf '%s %s %s\n' "$(date -Is)" "$$" "$*" >> "$LOG"; }
+json() { jq -n "$@"; }
+is_root() { [ "$(id -u)" -eq 0 ]; }
+
+require_root() {
+  if ! is_root; then
+    echo "pranto-security-ctl: this action needs root" >&2
+    exit 1
+  fi
+}
+
+svc_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+svc_enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
+
+usbguard_status() {
+  local active=false enabled=false policy=false rollback=false
+  svc_active usbguard && active=true
+  svc_enabled usbguard && enabled=true
+  [ -s "$USB_RULES" ] && policy=true
+  systemctl list-timers --all --no-legend 2>/dev/null | grep -q "$ROLLBACK_UNIT" && rollback=true
+  printf '{"installed":%s,"active":%s,"enabled":%s,"policy":%s,"rollback_pending":%s}' \
+    "$(command -v usbguard >/dev/null 2>&1 && echo true || echo false)" \
+    "$active" "$enabled" "$policy" "$rollback"
+}
+
+boot_status() {
+  local sb=false setup=false keys=false current
+  current=$(cat /sys/kernel/security/lockdown 2>/dev/null | tr -d '\n')
+  if bootctl status 2>/dev/null | grep -q "Secure Boot: enabled"; then sb=true; fi
+  if bootctl status 2>/dev/null | grep -qi "Setup Mode:.*enabled"; then setup=true; fi
+  [ -s /var/lib/sbctl/keys/db/db.key ] && keys=true
+  printf '{"secureboot":%s,"setup_mode":%s,"keys_created":%s,"lockdown":%s,"apparmor_supported":%s,"limine":"%s"}' \
+    "$sb" "$setup" "$keys" "$(printf '%s' "$current" | jq -Rsa .)" \
+    "$(modinfo apparmor >/dev/null 2>&1 && echo true || echo false)" \
+    "$(command -v limine-update >/dev/null 2>&1 && echo yes || echo no)"
+}
+
+action_status() {
+  local fw_active=false fw_enabled=false fw_default="" f2b=false audit=false rules=0
+  svc_active ufw && fw_active=true
+  svc_enabled ufw && fw_enabled=true
+  fw_default=$(grep -oE 'DEFAULT_INPUT_POLICY="[A-Z]+"' /etc/default/ufw 2>/dev/null | cut -d'"' -f2)
+  svc_active fail2ban && f2b=true
+  svc_active auditd && audit=true
+  rules=$(grep -hcE '^(-w|-a)' /etc/audit/rules.d/*.rules 2>/dev/null | awk '{s+=$1} END{print s+0}')
+  local user_manifest="$STATE/user-integrity.json" user_age="" root_age=""
+  [ -s "$user_manifest" ] && user_age=$(jq -r '.generated // ""' "$user_manifest" 2>/dev/null)
+  [ -s "$INTEGRITY" ] && root_age=$(jq -r '.generated // ""' "$INTEGRITY" 2>/dev/null)
+  json -n \
+    --argjson firewall "$(printf '{"active":%s,"enabled":%s,"default_input":"%s"}' "$fw_active" "$fw_enabled" "$fw_default")" \
+    --argjson fail2ban "$f2b" \
+    --argjson auditd "$(printf '{"active":%s,"rules":%s}' "$audit" "$rules")" \
+    --argjson usbguard "$(usbguard_status)" \
+    --argjson boot "$(boot_status)" \
+    --arg root_manifest "$root_age" --arg user_manifest "$user_age" \
+    '{generated: now|todate, firewall:$firewall, fail2ban:$fail2ban, auditd:$auditd,
+      usbguard:$usbguard, boot:$boot,
+      integrity:{root_manifest:(if $root_manifest=="" then null else $root_manifest end),
+                 user_manifest:(if $user_manifest=="" then null else $user_manifest end)}}'
+}
+
+# ── simple service toggles ──────────────────────────────────────────────────
+toggle_firewall() {
+  require_root
+  local want="$1"
+  if [ "$want" = on ]; then
+    ufw --force default deny incoming >/dev/null
+    ufw --force default allow outgoing >/dev/null
+    ufw --force enable >/dev/null
+    systemctl enable ufw >/dev/null 2>&1 || true
+  else
+    ufw --force disable >/dev/null
+  fi
+  log "firewall $want"
+}
+
+toggle_unit() {
+  require_root
+  local unit="$1" want="$2"
+  if [ "$want" = on ]; then
+    systemctl enable --now "$unit" >/dev/null 2>&1
+  else
+    systemctl disable --now "$unit" >/dev/null 2>&1
+  fi
+  log "$unit $want"
+}
+
+# ── USBGuard with dead-man switch ──────────────────────────────────────────
+usbguard_arm() {
+  require_root
+  local window="${1:-120}"
+  case "$window" in ''|*[!0-9]*) window=120 ;; esac
+  [ "$window" -ge 30 ] || window=30
+  [ "$window" -le 900 ] || window=900
+  command -v usbguard >/dev/null 2>&1 || { echo "usbguard is not installed" >&2; exit 1; }
+
+  # Keep a copy of the pre-arm config so a rollback is exact.
+  [ -f "$USB_CONF" ] && cp -a "$USB_CONF" "$STATE/usbguard-daemon.conf.bak"
+
+  # Policy snapshot: every device present right now is allowed. Devices plugged
+  # in later hit ImplicitPolicyTarget=block.
+  if ! usbguard generate-policy > "$USB_RULES.tmp" 2>/dev/null; then
+    echo "usbguard generate-policy failed; nothing was enabled" >&2
+    rm -f "$USB_RULES.tmp"; exit 1
+  fi
+  if ! grep -q '^allow' "$USB_RULES.tmp"; then
+    echo "generated policy would block every device; refusing to enable" >&2
+    rm -f "$USB_RULES.tmp"; exit 1
+  fi
+  mv "$USB_RULES.tmp" "$USB_RULES"
+  chmod 0600 "$USB_RULES"
+
+  if [ -f "$USB_CONF" ]; then
+    sed -i \
+      -e 's/^ImplicitPolicyTarget=.*/ImplicitPolicyTarget=block/' \
+      -e 's/^PresentDevicePolicy=.*/PresentDevicePolicy=allow/' \
+      -e 's/^InsertedDevicePolicy=.*/InsertedDevicePolicy=apply-policy/' \
+      "$USB_CONF"
+    grep -q '^ImplicitPolicyTarget=' "$USB_CONF" || echo 'ImplicitPolicyTarget=block' >> "$USB_CONF"
+    grep -q '^PresentDevicePolicy=' "$USB_CONF" || echo 'PresentDevicePolicy=allow' >> "$USB_CONF"
+  fi
+
+  systemctl enable usbguard >/dev/null 2>&1 || true
+  systemctl restart usbguard >/dev/null 2>&1 || true
+
+  systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
+  systemd-run --unit="$ROLLBACK_UNIT" --on-active="${window}s" \
+    /usr/local/sbin/pranto-security-ctl usbguard-disarm >/dev/null 2>&1 || true
+  log "usbguard armed with ${window}s rollback"
+  printf 'USBGuard armed. %s seconds to confirm; otherwise it disarms itself.\n' "$window"
+  printf 'If your keyboard still works, run: pranto-security-ctl usbguard-confirm\n'
+}
+
+usbguard_confirm() {
+  require_root
+  systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
+  systemctl reset-failed "$ROLLBACK_UNIT.timer" "$ROLLBACK_UNIT.service" >/dev/null 2>&1 || true
+  date -Is > "$STATE/usbguard-confirmed"
+  log "usbguard confirmed"
+  echo "USBGuard confirmed and left enforcing."
+}
+
+usbguard_disarm() {
+  require_root
+  systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
+  systemctl reset-failed "$ROLLBACK_UNIT.timer" "$ROLLBACK_UNIT.service" >/dev/null 2>&1 || true
+  systemctl disable --now usbguard >/dev/null 2>&1 || true
+  [ -f "$STATE/usbguard-daemon.conf.bak" ] && cp -a "$STATE/usbguard-daemon.conf.bak" "$USB_CONF"
+  rm -f "$STATE/usbguard-confirmed"
+  log "usbguard disarmed"
+  echo "USBGuard disarmed; previous daemon config restored."
+}
+
+# ── root-owned file integrity ──────────────────────────────────────────────
+root_files() {
+  printf '%s\n' \
+    /etc/sudoers /etc/default/ufw /etc/ld.so.preload /etc/ssh/sshd_config \
+    /etc/usbguard/usbguard-daemon.conf
+  find /etc/sudoers.d /etc/audit/rules.d -maxdepth 1 -type f 2>/dev/null
+  find /etc/systemd/system -maxdepth 2 -type f -name '*pranto*' 2>/dev/null
+  find /etc/systemd/system/audit-rules.service.d -maxdepth 1 -type f 2>/dev/null
+}
+
+hash_file() {
+  local f="$1"
+  [ -f "$f" ] || { printf '%s\tmissing\t-\t-\n' "$f"; return; }
+  printf '%s\t%s\t%s\t%s\n' "$f" "$(sha256sum "$f" | cut -d' ' -f1)" \
+    "$(stat -c %a "$f")" "$(stat -c %U:%G "$f")"
+}
+
+integrity_init() {
+  require_root
+  local tmp="$INTEGRITY.tmp"
+  {
+    printf '{"generated":"%s","files":{' "$(date -Is)"
+    first=1
+    while IFS= read -r f; do
+      IFS=$'\t' read -r path hash mode owner <<<"$(hash_file "$f")"
+      [ "$hash" = missing ] && continue
+      [ $first -eq 1 ] || printf ','
+      first=0
+      jq -Rn --arg p "$path" --arg h "$hash" --arg m "$mode" --arg o "$owner" \
+        '{($p):{sha256:$h,mode:$m,owner:$o}}' | tr -d '\n' | sed 's/^{//;s/}$//'
+    done < <(root_files)
+    printf '}}\n'
+  } > "$tmp"
+  if jq -e . "$tmp" >/dev/null 2>&1; then
+    mv "$tmp" "$INTEGRITY"
+    chmod 0600 "$INTEGRITY"
+    log "root integrity baseline written"
+    echo "Root integrity baseline: $(jq '.files|length' "$INTEGRITY") files"
+  else
+    rm -f "$tmp"
+    echo "failed to write integrity baseline" >&2
+    exit 1
+  fi
+}
+
+integrity_check() {
+  require_root
+  [ -s "$INTEGRITY" ] || { echo "no root integrity baseline; run integrity-init"; exit 3; }
+  python3 - "$INTEGRITY" <<'PY'
+import hashlib, json, os, stat, subprocess, sys
+man = json.load(open(sys.argv[1]))
+drift, checked = [], 0
+for path, meta in man.get("files", {}).items():
+    checked += 1
+    if not os.path.exists(path):
+        drift.append({"path": path, "change": "removed"}); continue
+    h = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    mode = oct(stat.S_IMODE(os.stat(path).st_mode))[2:]
+    if h != meta["sha256"]:
+        drift.append({"path": path, "change": "modified"})
+    elif mode != meta["mode"]:
+        drift.append({"path": path, "change": f"mode {meta['mode']}->{mode}"})
+print(json.dumps({"checked": checked, "drift": drift, "clean": not drift}, indent=1))
+sys.exit(1 if drift else 0)
+PY
+  local rc=$?
+  log "root integrity check rc=$rc"
+  return $rc
+}
+
+# ── boot plan (read-only) ──────────────────────────────────────────────────
+boot_plan() {
+  local apparmor=false sb=false setup=false lockdown now
+  modinfo apparmor >/dev/null 2>&1 && apparmor=true
+  bootctl status 2>/dev/null | grep -q "Secure Boot: enabled" && sb=true
+  bootctl status 2>/dev/null | grep -qi "Setup Mode:.*enabled" && setup=true
+  lockdown=$(cat /sys/kernel/security/lockdown 2>/dev/null | tr -d '\n')
+  now=$(grep '^KERNEL_CMDLINE\[default\]' /etc/default/limine 2>/dev/null | grep -c 'lockdown=')
+  cat <<EOF
+PRANTO://SEC — boot hardening plan (verified against this machine)
+──────────────────────────────────────────────────────────────────────
+1. Secure Boot ................ $([ "$sb" = true ] && echo ENABLED || echo DISABLED)
+   sbctl keys ................. $([ -s /var/lib/sbctl/keys/db/db.key ] && echo present || echo "not created")
+   firmware setup mode ........ $([ "$setup" = true ] && echo ENABLED || echo disabled)
+   $([ "$setup" = true ] && echo "   -> ready: sbctl create-keys && sbctl enroll-keys --microsoft" || echo "   -> reboot to firmware setup, enable Setup Mode, then: sbctl create-keys")
+   $([ "$setup" = true ] || echo "      sbctl enroll-keys --microsoft && sbctl sign -s /boot/EFI/BOOT/BOOTX64.EFI")
+
+2. AppArmor ................... $([ "$apparmor" = true ] && echo "module present" || echo "NOT IN THIS KERNEL")
+   $([ "$apparmor" = true ] && echo "   -> add apparmor=1 security=apparmor, reboot, verify aa-status" || echo "   -> cannot enable without a kernel that ships AppArmor. Do not add boot params.")
+
+3. Kernel lockdown ............ ${lockdown:-unavailable}
+   staged on cmdline .......... $([ "$now" -gt 0 ] && echo yes || echo no)
+   -> stage:  sudo pranto-security-ctl boot-stage-lockdown
+   -> undo:   sudo pranto-security-ctl boot-unstage-lockdown
+   -> rollback if it breaks boot: at the Limine menu choose the snapshot/fallback
+      entry, then run boot-unstage-lockdown. A full backup of /etc/default/limine
+      is kept in $BOOT_BACKUP_DIR.
+   Note: lockdown=integrity can refuse unsigned kernel modules. If Wi-Fi/GPU
+   stops working after reboot, use the fallback entry and unstage.
+
+4. USBGuard ................... $([ -s "$USB_RULES" ] && echo "policy present" || echo "no policy yet")
+   -> arm with rollback: sudo pranto-security-ctl usbguard-arm 120
+   -> keep it:            sudo pranto-security-ctl usbguard-confirm
+   -> undo:               sudo pranto-security-ctl usbguard-disarm
+EOF
+}
+
+boot_stage_lockdown() {
+  require_root
+  local stamp backup
+  stamp=$(date +%Y%m%d-%H%M%S)
+  backup="$BOOT_BACKUP_DIR/limine.$stamp"
+  cp -a /etc/default/limine "$backup"
+  if grep -q 'lockdown=' /etc/default/limine; then
+    echo "lockdown is already staged"; exit 0
+  fi
+  sed -i '/^KERNEL_CMDLINE\[default\]/ s/"$/ lockdown=integrity"/' /etc/default/limine
+  if ! limine-update >/dev/null 2>&1; then
+    cp -a "$backup" /etc/default/limine
+    limine-update >/dev/null 2>&1 || true
+    echo "limine-update failed; configuration restored" >&2
+    exit 1
+  fi
+  log "lockdown staged (backup $backup)"
+  echo "lockdown=integrity staged. Reboot to apply. Backup: $backup"
+  echo "If boot breaks, pick the fallback entry and run: pranto-security-ctl boot-unstage-lockdown"
+}
+
+boot_unstage_lockdown() {
+  require_root
+  local latest
+  latest=$(ls -t "$BOOT_BACKUP_DIR"/limine.* 2>/dev/null | head -1)
+  if [ -n "$latest" ]; then
+    cp -a "$latest" /etc/default/limine
+  else
+    sed -i 's/ lockdown=integrity//' /etc/default/limine
+  fi
+  limine-update >/dev/null 2>&1 || true
+  log "lockdown unstaged (restored ${latest:-inline})"
+  echo "lockdown removed from the kernel cmdline."
+}
+
+# ── dispatch ───────────────────────────────────────────────────────────────
+case "${1:-status}" in
+  status) action_status ;;
+  toggle-firewall-on) toggle_firewall on ;;
+  toggle-firewall-off) toggle_firewall off ;;
+  toggle-fail2ban-on) toggle_unit fail2ban on ;;
+  toggle-fail2ban-off) toggle_unit fail2ban off ;;
+  toggle-auditd-on) toggle_unit auditd on; toggle_unit audit-rules on ;;
+  toggle-auditd-off) toggle_unit auditd off ;;
+  usbguard-arm) usbguard_arm "${2:-120}" ;;
+  usbguard-confirm) usbguard_confirm ;;
+  usbguard-disarm) usbguard_disarm ;;
+  integrity-init) integrity_init ;;
+  integrity-check) integrity_check ;;
+  boot-plan) boot_plan ;;
+  boot-stage-lockdown) boot_stage_lockdown ;;
+  boot-unstage-lockdown) boot_unstage_lockdown ;;
+  *)
+    echo "usage: $0 {status|toggle-firewall-on|toggle-firewall-off|toggle-fail2ban-on|toggle-fail2ban-off|toggle-auditd-on|toggle-auditd-off|usbguard-arm [sec]|usbguard-confirm|usbguard-disarm|integrity-init|integrity-check|boot-plan|boot-stage-lockdown|boot-unstage-lockdown}" >&2
+    exit 2
+    ;;
+esac

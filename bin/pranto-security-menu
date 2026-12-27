@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# PRANTO//APEX — security control deck.
+# One key per control; every privileged action goes through the root-owned
+# pranto-security-ctl helper (NOPASSWD, whitelisted).
+set -uo pipefail
+CTL="/usr/local/sbin/pranto-security-ctl"
+RED=$'\033[38;5;203m'; BLU=$'\033[38;5;75m'; GRN=$'\033[38;5;78m'
+YEL=$'\033[38;5;214m'; DIM=$'\033[38;5;245m'; BOLD=$'\033[1m'; RST=$'\033[0m'
+
+if [ ! -x "$CTL" ]; then
+  echo "control helper missing: $CTL" >&2
+  exit 1
+fi
+if ! sudo -n "$CTL" status >/dev/null 2>&1; then
+  echo "the NOPASSWD rule for $CTL is missing" >&2
+  exit 1
+fi
+
+status_json() { sudo -n "$CTL" status 2>/dev/null; }
+
+render_header() {
+  local j="$1" fw f2b au usb sb ap lk
+  fw=$(jq -r 'if .firewall.active then "ON" else "OFF" end' <<<"$j")
+  f2b=$(jq -r 'if .fail2ban then "ON" else "OFF" end' <<<"$j")
+  au=$(jq -r 'if .auditd.active then "ON" else "OFF" end' <<<"$j")
+  usb=$(jq -r 'if .usbguard.active then "ARMED" else "OFF" end' <<<"$j")
+  sb=$(jq -r 'if .boot.secureboot then "ON" else "OFF" end' <<<"$j")
+  ap=$(jq -r 'if .boot.apparmor_supported then "READY" else "N/A" end' <<<"$j")
+  lk=$(jq -r '.boot.lockdown' <<<"$j" | sed 's/\[none\]/off/;s/ integrity.*/ integrity/')
+  printf '%s\n' "${RED}${BOLD}  DRAXOR · SECURITY CONTROL DECK${RST}"
+  printf '  %-10s %s   %-10s %s   %-10s %s\n' "FIREWALL" "$fw" "FAIL2BAN" "$f2b" "AUDITD" "$au"
+  printf '  %-10s %s   %-10s %s   %-10s %s\n' "USBGUARD" "$usb" "SECBOOT" "$sb" "APPARMOR" "$ap"
+  printf '  %-10s %s\n' "LOCKDOWN" "$lk"
+}
+
+while true; do
+  clear
+  j=$(status_json) || { echo "cannot read control status" >&2; exit 1; }
+  render_header "$j"
+  fw_state=$(jq -r '.firewall.active' <<<"$j")
+  f2b_state=$(jq -r '.fail2ban' <<<"$j")
+  au_state=$(jq -r '.auditd.active' <<<"$j")
+  usb_state=$(jq -r '.usbguard.active' <<<"$j")
+  usb_pending=$(jq -r '.usbguard.rollback_pending' <<<"$j")
+  choice=$(printf '%s\n' \
+    "◆ Firewall: turn $([ "$fw_state" = true ] && echo OFF || echo ON)" \
+    "◆ Fail2ban: turn $([ "$f2b_state" = true ] && echo OFF || echo ON)" \
+    "◆ Auditd: turn $([ "$au_state" = true ] && echo OFF || echo ON)" \
+    "◆ USBGuard: $([ "$usb_state" = true ] && echo DISARM || echo 'ARM (120s rollback)')" \
+    $([ "$usb_pending" = true ] && echo "◆ USBGuard: CONFIRM (cancel rollback)") \
+    "◆ Integrity: check user config" \
+    "◆ Integrity: re-baseline user config" \
+    "◆ Integrity: check root config" \
+    "◆ Integrity: re-baseline root config" \
+    "◆ Repair core services" \
+    "◆ Boot hardening plan (Secure Boot / AppArmor / lockdown)" \
+    "◆ Open APEX status" \
+    "◆ Back" |
+    fzf --height=95% --reverse --prompt='security > ' \
+        --header="DRAXOR · controls (sudo is pre-authorised for this helper)") || exit 0
+  case "$choice" in
+    "◆ Firewall: turn ON") sudo -n "$CTL" toggle-firewall-on ;;
+    "◆ Firewall: turn OFF") sudo -n "$CTL" toggle-firewall-off ;;
+    "◆ Fail2ban: turn ON") sudo -n "$CTL" toggle-fail2ban-on ;;
+    "◆ Fail2ban: turn OFF") sudo -n "$CTL" toggle-fail2ban-off ;;
+    "◆ Auditd: turn ON") sudo -n "$CTL" toggle-auditd-on ;;
+    "◆ Auditd: turn OFF") sudo -n "$CTL" toggle-auditd-off ;;
+    "◆ USBGuard: ARM (120s rollback)") sudo -n "$CTL" usbguard-arm 120 ;;
+    "◆ USBGuard: DISARM") sudo -n "$CTL" usbguard-disarm ;;
+    "◆ USBGuard: CONFIRM (cancel rollback)") sudo -n "$CTL" usbguard-confirm ;;
+    "◆ Integrity: check user config") "$HOME/.local/bin/pranto-integrity" check ;;
+    "◆ Integrity: re-baseline user config") "$HOME/.local/bin/pranto-integrity" init ;;
+    "◆ Integrity: check root config") sudo -n "$CTL" integrity-check ;;
+    "◆ Integrity: re-baseline root config") sudo -n "$CTL" integrity-init ;;
+    "◆ Repair core services") sudo -n "$CTL" repair-core ;;
+    "◆ Boot hardening plan (Secure Boot / AppArmor / lockdown)") sudo -n "$CTL" boot-plan | ${PAGER:-less} ;;
+    "◆ Open APEX status") "$HOME/.local/bin/pranto-apex" status ;;
+    "◆ Back"|"") exit 0 ;;
+  esac
+  printf '\n%s' "press enter to continue"
+  read -r _
+done

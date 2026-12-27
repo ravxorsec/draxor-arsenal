@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""DRAXOR COMMAND CENTER — hash-chained action ledger.
+
+Every command run through `draxor` is appended to an append-only JSONL file.
+Each entry carries the previous hash, so removing or editing history breaks
+verification. This is traceability for authorised work (evidence, client
+reporting, incident timeline) — not anti-forensics.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+LEDGER = os.path.join(HOME, "arsenal", "ledger", "ledger.jsonl")
+GENESIS = "0" * 64
+
+
+def digest(prev: str, ts: str, action: str, seq: int) -> str:
+    return hashlib.sha256(f"{prev}|{ts}|{action}|{seq}".encode()).hexdigest()
+
+
+def entries():
+    if not os.path.exists(LEDGER):
+        return []
+    out = []
+    with open(LEDGER, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                out.append({"corrupt": line})
+    return out
+
+
+def add(action: str) -> int:
+    os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
+    rows = entries()
+    last = rows[-1] if rows else None
+    prev = last.get("hash", GENESIS) if last and "hash" in last else GENESIS
+    seq = (last.get("seq", 0) + 1) if last and "seq" in last else 1
+    ts = datetime.now().astimezone().isoformat(timespec="seconds")
+    row = {"seq": seq, "ts": ts, "operator": os.environ.get("USER", "eap"),
+           "action": action[:500], "prev": prev, "hash": digest(prev, ts, action, seq)}
+    with open(LEDGER, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+    os.chmod(LEDGER, 0o600)
+    return 0
+
+
+def verify(as_json: bool = False) -> int:
+    rows = entries()
+    prev = GENESIS
+    for i, row in enumerate(rows, 1):
+        if "corrupt" in row:
+            result = {"ok": False, "at": i, "reason": "unparseable line"}
+            print(json.dumps(result) if as_json else f"BROKEN at line {i}: unparseable")
+            return 1
+        expect = digest(prev, row["ts"], row["action"], row["seq"])
+        if row.get("prev") != prev or row.get("hash") != expect:
+            result = {"ok": False, "at": row.get("seq"), "reason": "hash chain mismatch"}
+            print(json.dumps(result) if as_json else f"BROKEN at seq {row.get('seq')}: chain mismatch")
+            return 1
+        prev = row["hash"]
+    result = {"ok": True, "entries": len(rows), "head": prev}
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"ledger intact · {len(rows)} entries · head {prev[:16]}…")
+    return 0
+
+
+def show(limit: int) -> int:
+    rows = entries()[-limit:]
+    for row in rows:
+        if "corrupt" in row:
+            print("CORRUPT", row["corrupt"][:80])
+            continue
+        print(f"{row['seq']:>5}  {row['ts']}  {row['action']}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="DRAXOR action ledger")
+    sub = ap.add_subparsers(dest="cmd")
+    a = sub.add_parser("add"); a.add_argument("action")
+    v = sub.add_parser("verify"); v.add_argument("--json", action="store_true")
+    s = sub.add_parser("show"); s.add_argument("-n", type=int, default=25)
+    args = ap.parse_args()
+    if args.cmd == "add":
+        return add(args.action)
+    if args.cmd == "verify":
+        return verify(args.json)
+    if args.cmd == "show":
+        return show(args.n)
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# DRAXOR COMMAND CENTER — by Pranto.
+#   draxor                    command deck
+#   draxor warroom [--execute]  engagement mode (MCP up, brief)
+#   draxor aegis                defensive mode (repair, checks, brief)
+#   draxor standby              stop offensive services
+#   draxor status | brief | mcp ...
+#   draxor security             control deck (firewall, USBGuard, integrity)
+#   draxor agents               CLI agents + MCP wiring
+#   draxor rf [spectrum|setup]  RF / Wi-Fi frequency view
+#   draxor payload              authorised-lab payload generator
+#   draxor ledger [verify|show] tamper-evident action ledger
+#   draxor model [status|local|online|auto|health|use <id>]
+#   draxor audit | optimize | space | workflows
+#   draxor intel [refresh|check <ioc>|keys|test]  unified free threat intel
+#   draxor automation [status|enable|run]  always-on security loop
+#   draxor heretic             Heretic readiness check (training needs GPU)
+#   draxor gui                  graphical console
+#   draxor <tool args>          legacy arsenal console/tools
+set -uo pipefail
+BIN="$HOME/.local/bin"
+# Tamper-evident trace of every DRAXOR action (never blocks the command).
+[ -x "$BIN/draxor-ledger" ] && "$BIN/draxor-ledger" add "draxor $*" >/dev/null 2>&1 || true
+
+case "${1:-}" in
+  "")              exec "$BIN/pranto-apex" console ;;
+  warroom|red)     shift; exec "$BIN/pranto-apex" warroom "$@" ;;
+  aegis|blue)      exec "$BIN/pranto-apex" aegis ;;
+  standby|down|standdown) exec "$BIN/pranto-apex" standby ;;
+  status)          shift; exec "$BIN/pranto-apex" status "$@" ;;
+  brief)           exec "$BIN/pranto-apex" brief ;;
+  mcp)             shift; exec "$BIN/pranto-apex" mcp "$@" ;;
+  security|controls) exec "$BIN/pranto-security-menu" ;;
+  agents)          exec "$BIN/draxor-agents" "${@:2}" ;;
+  rf)              shift; exec "$BIN/draxor-rf" "$@" ;;
+  payload)         shift; exec "$BIN/draxor-payload" "$@" ;;
+  ledger)          shift; exec "$BIN/draxor-ledger" "$@" ;;
+  model)           shift; exec "$BIN/draxor-model" "$@" ;;
+  audit)           shift; exec "$BIN/draxor-ops" audit "$@" ;;
+  optimize)        shift; exec "$BIN/draxor-ops" optimize "$@" ;;
+  space)           shift; exec "$BIN/draxor-ops" space "$@" ;;
+  workflows)       shift; exec "$BIN/draxor-ops" workflows "$@" ;;
+  heretic)        shift; exec "$BIN/draxor-heretic" "$@" ;;
+  intel)          shift; exec "$BIN/draxor-intel" "$@" ;;
+  automation|auto) shift; exec "$BIN/draxor-automation" "$@" ;;
+  gui)             exec "$BIN/pranto-arsenal-gui" ;;
+  help|-h|--help)  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)               exec "$BIN/pranto-arsenal" "$@" ;;
+esac

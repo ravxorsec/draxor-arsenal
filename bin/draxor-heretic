@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Heretic readiness check (source is cloned at ~/arsenal/heretic).
+set -uo pipefail
+GPU=0
+if command -v nvidia-smi >/dev/null 2>&1 || ls /dev/nvidia* >/dev/null 2>&1; then
+  GPU=1
+fi
+RAM=$(free -g | awk '/Mem:/ {printf "%d", int($2)}')
+DISK=$(df -BG / | awk 'NR==2 {gsub(/G/, "", $4); print $4}')
+PY=$(python3 --version 2>&1)
+echo "heretic source : $( [ -d "$HOME/arsenal/heretic" ] && echo present || echo missing )"
+echo "gpu            : $([ $GPU -eq 1 ] && echo yes || echo no)"
+echo "ram (GiB)     : $RAM"
+echo "free disk (GiB): $DISK"
+echo "python         : $PY"
+if [ "$GPU" -ne 1 ]; then
+  echo "not supported on this machine: no GPU detected"
+  echo "Heretic training requires a CUDA-capable GPU (or compatible) and enough disk/RAM."
+  exit 1
+fi
+if [ "$RAM" -lt 16 ]; then
+  echo "not supported on this machine: less than 16 GiB RAM"
+  exit 1
+fi
+if [ "$DISK" -lt 20 ]; then
+  echo "not supported on this machine: less than 20 GiB free disk"
+  exit 1
+fi
+echo "ready: clone dependencies in ~/arsenal/heretic (uv sync) and run the heretic CLI."

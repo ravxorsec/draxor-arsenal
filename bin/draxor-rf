@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""DRAXOR COMMAND CENTER — RF / Wi-Fi frequency view.
+
+Turns the laptop's own Wi-Fi scan into a spectrum table and an SVG heatmap:
+channel, centre frequency, access points and strongest signal. This is real
+2.4/5 GHz occupancy data from your card.
+
+True through-wall "Wi-Fi camera" imaging needs dedicated radio hardware
+(nRF24L01 + Arduino, or ESP32-S3 CSI). `draxor rf setup` fetches that project
+and its sample logs and explains the wiring; it cannot run on a stock Wi-Fi
+card, and this tool does not pretend otherwise.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import os
+import shutil
+import subprocess
+import sys
+from collections import defaultdict
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+OUT = os.path.join(HOME, "arsenal", "rf")
+CAM = os.path.join(OUT, "wificamera")
+RED = "\033[38;5;203m" if sys.stdout.isatty() else ""
+DIM = "\033[38;5;245m" if sys.stdout.isatty() else ""
+BOLD = "\033[1m" if sys.stdout.isatty() else ""
+RST = "\033[0m" if sys.stdout.isatty() else ""
+
+
+def run(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout or p.stderr
+    except Exception as exc:  # noqa: BLE001
+        return 127, str(exc)
+
+
+def current_iface() -> str:
+    rc, out = run(["iw", "dev"])
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Interface "):
+            return line.split()[1]
+    return ""
+
+
+def scan() -> tuple[dict, str]:
+    iface = current_iface()
+    if not shutil.which("nmcli"):
+        return {}, iface
+    rc, out = run(["nmcli", "-t", "-f", "CHAN,FREQ,SIGNAL", "device", "wifi", "list", "--rescan", "yes"], 45)
+    buckets: dict[int, dict] = defaultdict(lambda: {"aps": 0, "best": 0, "chan": ""})
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) < 3:
+            continue
+        chan, freq, signal = parts[0], parts[1], parts[2]
+        mhz = "".join(ch for ch in freq if ch.isdigit())
+        if not mhz:
+            continue
+        key = int(mhz)
+        buckets[key]["aps"] += 1
+        buckets[key]["best"] = max(buckets[key]["best"], int("".join(c for c in signal if c.isdigit()) or 0))
+        buckets[key]["chan"] = chan
+    return dict(buckets), iface
+
+
+def svg(buckets: dict, iface: str) -> str:
+    os.makedirs(OUT, exist_ok=True)
+    path = os.path.join(OUT, f"spectrum-{datetime.now():%Y%m%d-%H%M%S}.svg")
+    width, height, pad = 1280, 640, 70
+    keys = sorted(buckets)
+    if not keys:
+        keys = [2412]
+    max_aps = max((v["aps"] for v in buckets.values()), default=1) or 1
+    bar = (width - 2 * pad) / max(len(keys), 1)
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        f'<rect width="{width}" height="{height}" fill="#06090f"/>',
+        '<defs><linearGradient id="g" x1="0" y1="1" x2="0" y2="0">'
+        '<stop offset="0%" stop-color="#3a0710"/><stop offset="100%" stop-color="#ff3b5c"/></linearGradient>'
+        '<linearGradient id="scan" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" stop-color="#ff3b5c" stop-opacity=".08"/>'
+        '<stop offset="100%" stop-color="#ff3b5c" stop-opacity="0"/></linearGradient></defs>',
+        f'<text x="{pad}" y="42" fill="#ff3b5c" font-family="monospace" font-size="24" font-weight="bold">DRAXOR // RF SPECTRUM</text>',
+        f'<text x="{width - pad}" y="42" text-anchor="end" fill="#93a3ba" font-family="monospace" font-size="13">'
+        f'{html.escape(iface or "no interface")} · {datetime.now():%Y-%m-%d %H:%M} · {len(keys)} frequencies</text>',
+    ]
+    # grid
+    for i in range(5):
+        y = pad + (height - 2 * pad) * i / 4
+        parts.append(f'<line x1="{pad}" y1="{y:.0f}" x2="{width - pad}" y2="{y:.0f}" stroke="#ff3b5c" stroke-opacity=".12"/>')
+    parts.append(f'<rect x="0" y="0" width="{width}" height="{height}" fill="url(#scan)"/>')
+    for i, mhz in enumerate(keys):
+        v = buckets.get(mhz, {"aps": 0, "best": 0, "chan": ""})
+        h = (height - 2 * pad - 40) * (v["aps"] / max_aps)
+        x = pad + i * bar + bar * 0.15
+        y = height - pad - 30 - h
+        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar*0.7:.1f}" height="{h:.1f}" fill="url(#g)" stroke="#ff3b5c" stroke-opacity=".5"/>')
+        parts.append(f'<text x="{x+bar*0.35:.1f}" y="{height-pad-12}" transform="rotate(-55 {x+bar*0.35:.1f} {height-pad-12})" '
+                     f'fill="#93a3ba" font-family="monospace" font-size="10">{mhz}·ch{v["chan"] or "?"}</text>')
+        if v["aps"]:
+            parts.append(f'<text x="{x+bar*0.35:.1f}" y="{y-6:.1f}" text-anchor="middle" fill="#e7edf5" font-family="monospace" font-size="11">{v["best"]}</text>')
+    parts.append(f'<text x="{pad}" y="{height-18}" fill="#93a3ba" font-family="monospace" font-size="11">'
+                 f'bar height = access points on frequency · number = strongest RSSI</text>')
+    parts.append("</svg>")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(parts))
+    return path
+
+
+def setup_camera() -> int:
+    os.makedirs(OUT, exist_ok=True)
+    if not os.path.isdir(CAM):
+        rc, out = run(["git", "clone", "--depth", "1",
+                       "https://github.com/emaadparacha/WifiCamera.git", CAM], 180)
+        if rc != 0:
+            print(f"{RED}clone failed:{RST} {out.strip()[:200]}")
+            return 1
+    print(f"{RED}{BOLD}WifiCamera — hardware path{RST}")
+    print(f"  repo: {CAM}")
+    print("""
+  This project images the 2.4 GHz band with a directional antenna and a
+  dedicated nRF24L01 radio on an Arduino; it does not work with a laptop's
+  Wi-Fi card. Bill of materials:
+    - Arduino Uno/Nano
+    - nRF24L01+ PA/LNA module (with 3.3 V adapter)
+    - directional 2.4 GHz cantenna or Yagi
+  Firmware:  WifiCamera/Arduino_nRF24L01/
+  Renderer:  WifiCamera/Wifi_Image_Processing.pde (Processing)
+  Sample logs: WifiCamera/SampleLogs/  → open the .pde and run against them.
+
+  For a software-only 2.4/5 GHz occupancy view that works on this laptop now:
+    draxor rf spectrum
+""")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="RF / Wi-Fi frequency view")
+    ap.add_argument("cmd", nargs="?", default="spectrum", choices=["spectrum", "setup", "iface"])
+    args = ap.parse_args()
+    if args.cmd == "setup":
+        return setup_camera()
+    if args.cmd == "iface":
+        rc, out = run(["iw", "dev"])
+        print(out.strip() or "no wireless interface")
+        return 0
+    buckets, iface = scan()
+    print(f"{RED}{BOLD}DRAXOR · RF SPECTRUM{RST}")
+    if not iface:
+        print(f"  {DIM}no wireless interface found{RST}")
+        return 1
+    print(f"{DIM}interface {iface} · source: nmcli scan · {len(buckets)} frequencies{RST}\n")
+    if not buckets:
+        print("  no scan data (NetworkManager may not manage this interface)")
+        print("  try: sudo iw dev " + iface + " scan | grep -E 'freq|signal'")
+        return 1
+    print(f"  {'MHz':>6} {'CH':>4} {'APs':>4} {'RSSI':>5}")
+    for mhz in sorted(buckets):
+        v = buckets[mhz]
+        print(f"  {mhz:>6} {str(v['chan']):>4} {v['aps']:>4} {v['best']:>5}")
+    path = svg(buckets, iface)
+    print(f"\n  {DIM}heatmap:{RST} {path}")
+    print(f"  {DIM}hardware camera path: draxor rf setup{RST}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

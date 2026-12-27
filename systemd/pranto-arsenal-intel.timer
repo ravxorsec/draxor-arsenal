@@ -1,0 +1,12 @@
+[Unit]
+Description=PRANTO://SEC — daily threat-intel refresh
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+OnCalendar=*-*-* 18:30:00
+OnBootSec=2min
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

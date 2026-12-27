@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""DRAXOR COMMAND CENTER — MCP control plane.
+
+One registry, one source of truth. This tool writes the MCP wiring into every
+agent that speaks MCP, and can verify that each server actually answers a
+JSON-RPC initialize + tools/list handshake (not just that a config file exists).
+
+  draxor-mcp list                 servers, roles, transport, per-agent count
+  draxor-mcp check                verify configs + handshake each enabled server
+  draxor-mcp refresh              regenerate every agent's MCP config
+  draxor-mcp open                 run a long-lived MCP bridge on a unix socket
+  draxor-mcp hex [up|down|status] start/stop/health the HexStrike service
+
+Everything is loopback only. There is no remote listener anywhere.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CFG = HOME / ".config/pranto-arsenal"
+STATE = HOME / ".local/share/pranto-arsenal"
+MCP_JSON = CFG / "mcp.json"
+BACKUP = CFG / "backups"
+HEX_HEALTH = "http://127.0.0.1:8888/health"
+HEX_UNIT = "pranto-hexstrike.service"
+OPENCODE = HOME / ".config/opencode/opencode.json"
+
+RED = "\033[38;5;203m"
+GRN = "\033[38;5;78m"
+YEL = "\033[38;5;214m"
+DIM = "\033[38;5;245m"
+BOLD = "\033[1m"
+RST = "\033[0m"
+
+
+def info() -> dict:
+    return json.loads(MCP_JSON.read_text())
+
+
+def log(msg: str) -> None:
+    print(f"  {msg}")
+
+
+def have(cmd: str) -> bool:
+    return shutil.which(cmd) is not None
+
+
+# ── server definitions ───────────────────────────────────────────────────────
+def servers() -> dict:
+    """Canonical server registry (also written to mcp.json by refresh)."""
+    return {
+        "hexstrike": {
+            "kind": "stdio",
+            "command": str(HOME / "arsenal/hexstrike/.venv/bin/python"),
+            "args": [str(HOME / "arsenal/hexstrike/hexstrike_mcp.py"),
+                     "--server", "http://127.0.0.1:8888"],
+            "role": "offensive orchestration (loopback HexStrike API :8888)",
+            "requires_service": HEX_UNIT,
+        },
+        "filesystem": {
+            "kind": "stdio",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-filesystem",
+                     str(HOME / "arsenal"), str(HOME / "Projects")],
+            "role": "scoped file access for evidence and reports",
+        },
+        "memory": {
+            "kind": "stdio",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-memory"],
+            "role": "persistent engagement knowledge graph",
+        },
+        "sequential-thinking": {
+            "kind": "stdio",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+            "role": "structured multi-step planning",
+        },
+        "fetch": {
+            "kind": "stdio",
+            "command": "uvx",
+            "args": ["mcp-server-fetch"],
+            "role": "CVE and advisory retrieval",
+        },
+        "time": {
+            "kind": "stdio",
+            "command": "uvx",
+            "args": ["mcp-server-time"],
+            "role": "engagement timeline normalisation",
+        },
+        "playwright": {
+            "kind": "stdio",
+            "command": "npx",
+            "args": ["-y", "@playwright/mcp@latest"],
+            "role": "headless browser for authenticated and JS-heavy targets",
+        },
+    }
+
+
+# optional servers: listed, verified, but not wired unless you ask
+OPTIONAL = {
+    "osint": {
+        "command": "uvx",
+        "args": ["osint-mcp-server"],
+        "role": "OSINT aggregation (Shodan, VirusTotal, Censys, DNS, WHOIS)",
+        "hint": "requires API keys in ~/.config/pranto-arsenal/api.env",
+    },
+    "cve": {
+        "command": "npx",
+        "args": ["-y", "nvd-cve-mcp"],
+        "role": "NVD CVE lookups without an API key",
+        "hint": "low-rate by design; use the local EPSS/KEV cache for bulk work",
+    },
+    "payload": {
+        "command": "npx",
+        "args": ["-y", "sekudo-mcp"],
+        "role": "scope-gated DAST/exploitation assist (opt-in only)",
+        "hint": "writes nothing outside the target scope; not enabled by default",
+    },
+}
+
+
+# ── per-agent targets ─────────────────────────────────────────────────────────
+def agent_targets() -> list[tuple[str, str, str, str]]:
+    """(key, label, config path, config kind)."""
+    return [
+        ("claude", "Claude Code", HOME / ".claude.json", "json.mcpServers"),
+        ("codex", "Codex CLI", HOME / ".codex/config.toml", "toml"),
+        ("gemini", "Gemini CLI", HOME / ".gemini/settings.json", "json.mcpServers"),
+        ("qwen", "Qwen Code", HOME / ".qwen/settings.json", "json.mcpServers"),
+        ("opencode", "OpenCode", HOME / ".config/opencode/opencode.json", "json.mcp"),
+        ("crush", "Crush", HOME / ".config/crush/crushrc", "crushrc"),
+        ("copilot", "GitHub Copilot CLI", HOME / ".copilot/mcp-config.json", "json.mcpServers"),
+    ]
+
+
+def _write_json(path: Path, data: dict, mcp_key: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        old = json.loads(path.read_text())
+    except Exception:
+        old = {}
+    merged = dict(old)
+    merged[mcp_key] = servers()
+    path.write_text(json.dumps(merged, indent=2) + "\n")
+    os.chmod(path, 0o600)
+
+
+def _write_toml(path: Path, key: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for name, srv in servers().items():
+        lines.append(f"\n[mcp_servers.{name}]")
+        lines.append(f"command = {json.dumps(srv['command'])}")
+        for i, arg in enumerate(srv["args"]):
+            lines.append(f"args = [{json.dumps(srv['args'][0])}, " + ", ".join(json.dumps(a) for a in srv["args"][1:]) + "]")
+        lines.append(f"enabled = {str(name != 'hexstrike').lower()}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _write_crushrc(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for name, srv in servers().items():
+        lines.append(f"mcp add {name} {json.dumps(srv['command'])} " + " ".join(json.dumps(a) for a in srv["args"]))
+    path.write_text("\n".join(lines) + "\n")
+
+
+def refresh(opencode_only: bool = False) -> int:
+    BACKUP.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    changed = 0
+    for key, label, path, kind in agent_targets():
+        if opencode_only and key != "opencode":
+            continue
+        if path.exists():
+            try:
+                dst = BACKUP / f"{key}-{stamp}.bak"
+                shutil.copy2(path, dst)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  {YEL}backup failed for {key}: {exc}{RST}")
+        if kind == "toml":
+            _write_toml(path, "mcp_servers")
+        elif kind == "crushrc":
+            _write_crushrc(path)
+        else:
+            _write_json(path, {}, kind.split(".", 1)[1])
+        print(f"  {GRN}●{RST} {label:<22} {path}")
+        changed += 1
+    # OpenCode also owns the provider block and model; refresh mcp only, keep model.
+    if OPENCODE.exists():
+        try:
+            cfg = json.loads(OPENCODE.read_text())
+        except Exception:
+            cfg = {}
+        cfg["mcp"] = servers()
+        cfg.setdefault("provider", {})
+        OPENCODE.write_text(json.dumps(cfg, indent=2) + "\n")
+        os.chmod(OPENCODE, 0o600)
+        print(f"  {GRN}●{RST} {'OpenCode':<22} {OPENCODE}")
+        changed += 1
+    print(f"\n  {BOLD}{changed} agent configs written{RST}  (backups: {BACKUP})")
+    return 0
+
+
+# ── verification ──────────────────────────────────────────────────────────────
+def count_mcp(path: Path, kind: str) -> int:
+    try:
+        text = path.read_text()
+    except Exception:
+        return 0
+    if kind == "toml":
+        return text.count("\n[mcp_servers.")
+    if kind == "crushrc":
+        return text.count("\nmcp add ")
+    try:
+        data = json.loads(text)
+        block = data.get("mcpServers") or data.get("mcp") or {}
+        return len(block)
+    except Exception:
+        return 0
+
+
+def handshake(name: str, srv: dict, timeout: float = 25.0) -> tuple[bool, str]:
+    """Speak MCP stdio JSON-RPC: initialize then tools/list."""
+    exe = srv.get("command", "")
+    if exe in ("npx", "uvx"):
+        pass
+    elif not have(Path(exe).name if "/" not in exe else exe):
+        return False, "launcher not found"
+
+    init = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05",
+                   "capabilities": {}, "clientInfo": {"name": "draxor-mcp", "version": "2"}},
+    }) + "\n"
+    listed = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+
+    try:
+        p = subprocess.run([exe, *srv["args"]], input=init + listed,
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"no reply within {int(timeout)}s (server may need a key or network)"
+    except FileNotFoundError:
+        return False, "command not found"
+
+    tools = 0
+    ok = False
+    for line in p.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        if msg.get("id") == 1:
+            if "result" in msg and "protocolVersion" in msg.get("result", {}):
+                ok = True
+        elif msg.get("id") == 2:
+            tools = len((msg.get("result") or {}).get("tools") or [])
+    if not ok:
+        err = (p.stderr or "").strip().splitlines()
+        return False, (err[-1][:160] if err else "no initialize response")
+    return True, f"initialize ok, {tools} tools"
+
+
+def check(verbose: bool = True) -> int:
+    print(f"\n{BOLD}MCP CONTROL PLANE — verification{RST}\n")
+    reg = servers()
+    print(f"  registry: {len(reg)} default servers, {len(OPTIONAL)} optional")
+    bad = 0
+
+    for name, srv in reg.items():
+        if name == "hexstrike":
+            rc, out = 0, ""
+            try:
+                out = subprocess.run(["systemctl", "--user", "is-active", HEX_UNIT],
+                                     capture_output=True, text=True).stdout.strip()
+            except Exception:
+                pass
+            if out != "active":
+                print(f"  {YEL}!{RST} {name:<20} service not active (run: draxor warroom)")
+                continue
+        ok, detail = handshake(name, srv)
+        if ok:
+            print(f"  {GRN}✓{RST} {name:<20} {detail}")
+        else:
+            print(f"  {YEL}!{RST} {name:<20} {detail}")
+            bad += 1
+
+    print(f"\n  {'BOLD' if bad else ''}{'PASS' if not bad else 'WARN'}: "
+          f"{len(reg) - bad}/{len(reg)} servers answer{RST}")
+    for name, opt in OPTIONAL.items():
+        print(f"  {DIM}optional {name}: {opt['hint']}{RST}")
+    return 0 if bad == 0 else 1
+
+
+def status() -> int:
+    print(f"{BOLD}HexStrike service{RST}")
+    try:
+        p = subprocess.run(["systemctl", "--user", "is-active", HEX_UNIT],
+                           capture_output=True, text=True)
+        print(f"  unit   : {p.stdout.strip() or 'unknown'}")
+    except Exception:
+        print("  unit   : n/a")
+    try:
+        import urllib.request
+        with urllib.request.urlopen(HEX_HEALTH, timeout=4) as fh:
+            d = json.load(fh)
+        print(f"  health : {d.get('status', 'unknown')}")
+        print(f"  tools  : {d.get('total_tools_count', '?')} available "
+              f"({d.get('all_essential_tools_available', False)} essential complete)")
+        cs = d.get("category_stats", {})
+        for k in ("network", "web_security", "osint", "exploitation", "forensics"):
+            if k in cs:
+                v = cs[k]
+                print(f"  {k:<12}: {v.get('available')}/{v.get('total')}")
+    except Exception as exc:
+        print(f"  {YEL}not reachable: {exc}{RST}")
+        return 1
+    return 0
+
+
+def hex_cmd(cmd: str) -> int:
+    if cmd == "up":
+        subprocess.run(["systemctl", "--user", "start", HEX_UNIT], check=False)
+        for _ in range(20):
+            try:
+                import urllib.request
+                with urllib.request.urlopen(HEX_HEALTH, timeout=2) as fh:
+                    json.load(fh)
+                print(f"  {GRN}●{RST} HexStrike online on 127.0.0.1:8888")
+                return 0
+            except Exception:
+                time.sleep(1)
+        print(f"  {YEL}!{RST} HexStrike did not answer; check: journalctl --user -u {HEX_UNIT}")
+        return 1
+    if cmd == "down":
+        subprocess.run(["systemctl", "--user", "stop", HEX_UNIT], check=False)
+        print(f"  {DIM}HexStrike stopped (monitoring unaffected){RST}")
+        return 0
+    return status()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="draxor-mcp")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("list")
+    sub.add_parser("check")
+    sub.add_parser("refresh")
+    sub.add_parser("status")
+    sub.add_parser("open")
+    h = sub.add_parser("hex")
+    h.add_argument("action", nargs="?", default="status", choices=["up", "down", "status"])
+    args = ap.parse_args()
+
+    cmd = args.cmd or "list"
+    if cmd == "list":
+        print(f"{BOLD}MCP SERVERS — DRAXOR CONTROL PLANE{RST}\n")
+        for name, srv in servers().items():
+            print(f"  {BOLD}{name:<20}{RST} {srv['role']}")
+            print(f"  {DIM}  {' '.join([srv['command'], *srv['args']])}{RST}")
+        if OPTIONAL:
+            print(f"\n  {DIM}optional (not wired):{RST}")
+            for name, srv in OPTIONAL.items():
+                print(f"    {name:<18} {srv['role']}  {DIM}— {srv['hint']}{RST}")
+        return 0
+    if cmd == "refresh":
+        return refresh()
+    if cmd == "check":
+        return check()
+    if cmd == "status":
+        return status()
+    if cmd == "open":
+        print("OpenCode terminals: set OPENCODE_SERVER=http://127.0.0.1:8788")
+        print("(see ~/.config/opencode/opencode.json for the SSE/HTTP endpoint)")
+        return 0
+    if cmd == "hex":
+        return hex_cmd(args.action)
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

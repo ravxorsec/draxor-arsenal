@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""DRAXOR COMMAND CENTER — tamper-evident baseline for operator configuration.
+
+Hashes the files that define how this machine behaves: shell startup, Hyprland,
+Omarchy shell/theme, the arsenal catalog/scope, user units, the Pranto binaries
+and the APEX/MCP configuration. `init` writes the baseline, `check` reports
+added / removed / modified / mode-changed files and exits 1 on drift.
+
+Root-owned files are covered separately by `pranto-security-ctl integrity-*`.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".local", "share", "pranto-arsenal", "integrity")
+MANIFEST = os.path.join(STATE, "manifest.json")
+LAST = os.path.join(STATE, "last-check.json")
+
+PATTERNS = [
+    ".bashrc", ".bash_profile", ".profile", ".zshrc",
+    ".config/fish/config.fish",
+    ".config/hypr/*.lua",
+    ".config/omarchy/shell.json",
+    ".config/omarchy/extensions/*.jsonc",
+    ".config/omarchy/plugins/eap.*/*.qml",
+    ".config/omarchy/plugins/eap.*/manifest.json",
+    ".config/omarchy/themes/draxor/colors.toml",
+    ".config/omarchy/scripts/pranto-*.sh",
+    ".config/pranto-arsenal/*.tsv",
+    ".config/pranto-arsenal/scope.txt",
+    ".config/pranto-arsenal/mcp.json",
+    ".config/systemd/user/pranto-*.service",
+    ".config/systemd/user/pranto-*.timer",
+    ".local/bin/pranto-*",
+    ".local/bin/omarchy-security",
+    ".local/share/applications/pranto-arsenal.desktop",
+    ".config/starship.toml",
+    ".config/fastfetch/config.jsonc",
+    ".ssh/authorized_keys",
+    ".ssh/config",
+    "/usr/local/sbin/pranto-security-ctl",
+]
+
+RED = "\033[38;5;203m" if sys.stdout.isatty() else ""
+GRN = "\033[38;5;78m" if sys.stdout.isatty() else ""
+YEL = "\033[38;5;214m" if sys.stdout.isatty() else ""
+DIM = "\033[38;5;245m" if sys.stdout.isatty() else ""
+BOLD = "\033[1m" if sys.stdout.isatty() else ""
+RST = "\033[0m" if sys.stdout.isatty() else ""
+
+
+def expand(pattern: str) -> str:
+    if pattern.startswith("/"):
+        return pattern
+    return os.path.join(HOME, pattern)
+
+
+def collect() -> dict:
+    files = {}
+    for pattern in PATTERNS:
+        for path in glob.glob(expand(pattern)):
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            try:
+                st = os.stat(path)
+                digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+            except OSError:
+                continue
+            files[path] = {
+                "sha256": digest,
+                "mode": oct(stat.S_IMODE(st.st_mode))[2:],
+                "size": st.st_size,
+                "mtime": int(st.st_mtime),
+            }
+    return files
+
+
+def write_json(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(tmp, path)
+
+
+def load(path: str):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def cmd_init(args) -> int:
+    data = {"version": 1, "generated": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "files": collect()}
+    write_json(MANIFEST, data)
+    print(f"{RED}{BOLD}DRAXOR integrity baseline{RST}")
+    print(f"  {len(data['files'])} files hashed → {MANIFEST}")
+    return 0
+
+
+def cmd_check(args) -> int:
+    manifest = load(MANIFEST)
+    if not manifest:
+        print("no baseline yet — run: pranto-integrity init", file=sys.stderr)
+        return 3
+    old = manifest.get("files", {})
+    new = collect()
+    added = sorted(set(new) - set(old))
+    removed = sorted(set(old) - set(new))
+    modified, mode_changed = [], []
+    for path in sorted(set(old) & set(new)):
+        if old[path]["sha256"] != new[path]["sha256"]:
+            modified.append(path)
+        elif old[path]["mode"] != new[path]["mode"]:
+            mode_changed.append(path)
+    drift = bool(added or removed or modified or mode_changed)
+    report = {
+        "generated": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "baseline": manifest.get("generated"),
+        "checked": len(new),
+        "added": added,
+        "removed": removed,
+        "modified": modified,
+        "mode_changed": mode_changed,
+        "clean": not drift,
+    }
+    write_json(LAST, report)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"{RED}{BOLD}DRAXOR integrity check{RST}")
+        print(f"{DIM}baseline {manifest.get('generated')} · {len(new)} files checked{RST}")
+        if not drift:
+            print(f"  {GRN}clean{RST} — no configuration drift")
+        for label, items, color in (("ADDED", added, YEL), ("REMOVED", removed, RED),
+                                    ("MODIFIED", modified, RED),
+                                    ("MODE", mode_changed, YEL)):
+            for path in items:
+                print(f"  {color}{label:<8}{RST} {path}")
+        if drift:
+            print(f"\n  {RED}{len(added)+len(removed)+len(modified)+len(mode_changed)} changes{RST} "
+                  f"· review, then `pranto-integrity init` to accept")
+    if args.notify and drift:
+        body = f"{len(modified)} modified · {len(added)} added · {len(removed)} removed"
+        subprocess.run(["notify-send", "-u", "critical", "-a", "DRAXOR",
+                        "Configuration drift detected", body], timeout=10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 1 if drift else 0
+
+
+def cmd_status(args) -> int:
+    manifest = load(MANIFEST)
+    last = load(LAST)
+    if args.json:
+        print(json.dumps({"baseline": manifest, "last_check": last}, indent=2))
+        return 0
+    print(f"{BOLD}baseline:{RST} {manifest['generated'] if manifest else 'none'} "
+          f"({len(manifest.get('files', {})) if manifest else 0} files)")
+    if last:
+        print(f"{BOLD}last check:{RST} {last['generated']} · "
+              f"{GRN + 'clean' + RST if last['clean'] else RED + 'drift' + RST}")
+    else:
+        print(f"{BOLD}last check:{RST} never")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="configuration integrity baseline")
+    sub = ap.add_subparsers(dest="cmd")
+    for name, fn, helptext in (
+        ("init", cmd_init, "write a new baseline from the current files"),
+        ("check", cmd_check, "compare the current files to the baseline"),
+        ("status", cmd_status, "show baseline and last check"),
+    ):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("--json", action="store_true")
+        p.add_argument("--notify", action="store_true")
+        p.set_defaults(func=fn)
+    args = ap.parse_args()
+    if not getattr(args, "func", None):
+        ap.print_help()
+        return 2
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

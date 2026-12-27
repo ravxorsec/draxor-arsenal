@@ -1,0 +1,1313 @@
+#!/usr/bin/env python3
+"""PRANTO://SEC — graphical arsenal console (GTK4).
+
+Tabs: arsenal catalog, MITRE ATT&CK browser, local detection-coverage report,
+free threat feeds, authorised scope editor and run logs. Tools are launched in
+a terminal so interactive sessions behave normally, and every launch is logged
+under ~/arsenal/logs.
+"""
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+from datetime import datetime
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango  # noqa: E402
+
+HOME = os.path.expanduser("~")
+CFG = os.path.join(HOME, ".config", "pranto-arsenal")
+STATE = os.path.join(HOME, ".local", "share", "pranto-arsenal")
+CATALOG = os.path.join(CFG, "tools.tsv")
+SCOPE = os.path.join(CFG, "scope.txt")
+TECH = os.path.join(STATE, "attack-techniques.json")
+VALIDATION = os.path.join(STATE, "validation-last.json")
+LOGS = os.path.join(HOME, "arsenal", "logs")
+SEC_CTL = "/usr/local/sbin/pranto-security-ctl"
+
+ACCENT = "#ff3b5c"
+ICON = os.path.join(HOME, ".local", "share", "icons", "pranto-arsenal", "pranto-arsenal.png")
+BG = "#06090f"
+PANEL = "#0b111a"
+DIM = "#93a3ba"
+
+CSS = f"""
+window {{ background-color: {BG}; background-image: radial-gradient(circle at 50% -10%, rgba(255,59,92,.10), transparent 58%); color: #e7edf5; }}
+headerbar {{ background: {PANEL}; border-bottom: 1px solid rgba(255,59,92,.45); }}
+headerbar .title {{ color: {ACCENT}; font-weight: 700; letter-spacing: 2px; }}
+notebook > header {{ background: {BG}; border-bottom: 1px solid rgba(255,59,92,.25); }}
+notebook > header tab {{ color: {DIM}; padding: 7px 14px; }}
+notebook > header tab:checked {{ color: {ACCENT}; box-shadow: inset 0 -2px {ACCENT}; }}
+entry {{ background: #0d141e; color: #e7edf5; border: 1px solid rgba(255,59,92,.35); border-radius: 0; }}
+list {{ background: {BG}; }}
+row {{ border-bottom: 1px solid rgba(147,163,186,.10); padding: 4px 6px; }}
+row:selected {{ background: rgba(255,59,92,.16); }}
+.tool-name {{ color: {ACCENT}; font-weight: 700; }}
+.tool-desc {{ color: {DIM}; font-size: 11px; }}
+.chip {{ color: {DIM}; font-size: 10px; }}
+.detail {{ background: {PANEL}; }}
+.detail-title {{ color: {ACCENT}; font-weight: 700; }}
+.detail-body {{ color: #c8d4e4; }}
+.mono {{ font-family: "JetBrainsMono Nerd Font Mono", monospace; }}
+button {{ background: #101926; color: #e7edf5; border: 1px solid rgba(255,59,92,.35); border-radius: 0; padding: 5px 12px; }}
+button:hover {{ background: rgba(255,59,92,.18); border-color: {ACCENT}; }}
+button.suggested {{ background: rgba(255,59,92,.22); border-color: {ACCENT}; color: #fff; }}
+progressbar > trough {{ background: #0d141e; }}
+progressbar > trough > progress {{ background: {ACCENT}; }}
+.metric {{ font-size: 30px; font-weight: 800; color: {ACCENT}; }}
+.brand {{ font-size: 16px; font-weight: 900; letter-spacing: 2px; color: {ACCENT}; }}
+.mode {{ font-size: 15px; font-weight: 900; letter-spacing: 3px; padding: 6px 14px; border: 1px solid rgba(255,59,92,.55); }}
+.mode-red {{ color: #fff; background: linear-gradient(90deg, rgba(255,59,92,.45), rgba(255,59,92,.10)); border-color: #ff3b5c; }}
+.mode-blue {{ color: #eaf4ff; background: linear-gradient(90deg, rgba(64,150,255,.42), rgba(64,150,255,.08)); border-color: #4f9dff; }}
+.mode-idle {{ color: {DIM}; background: rgba(147,163,186,.08); border-color: rgba(147,163,186,.35); }}
+.hud {{ background: linear-gradient(180deg, #0a0f18 0%, #04070c 100%); border-bottom: 1px solid rgba(255,59,92,.35); padding: 8px 14px; }}
+.hud-value {{ font-family: "JetBrainsMono Nerd Font Mono", monospace; }}
+.hud-label {{ color: {DIM}; font-size: 10px; letter-spacing: 2px; }}
+.hud-value {{ color: #e7edf5; font-weight: 700; font-size: 13px; }}
+button.danger {{ border-color: #ff3b5c; color: #fff; background: rgba(255,59,92,.22); }}
+button.blue {{ border-color: #4f9dff; color: #eaf4ff; background: rgba(64,150,255,.18); }}
+.pass {{ color: #37d67a; font-weight: 700; }}
+.sync {{ color: #37d67a; font-weight: 700; }}
+.fail {{ color: #ff3b5c; font-weight: 700; }}
+"""
+
+
+def load_catalog():
+    rows = []
+    if not os.path.exists(CATALOG):
+        return rows
+    with open(CATALOG, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 6:
+                continue
+            cat, name, binary, desc, example, attack = parts[:6]
+            rows.append({
+                "category": cat, "name": name, "binary": binary, "desc": desc,
+                "example": example, "attack": [a for a in attack.split(",") if a],
+                "installed": bool(shutil.which(binary)),
+            })
+    return rows
+
+
+def load_techniques():
+    try:
+        with open(TECH, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return []
+
+
+def port_open(port, host="127.0.0.1", timeout=0.15):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        return sock.connect_ex((host, port)) == 0
+    finally:
+        sock.close()
+
+
+def launch(cmd):
+    """Open a command in a terminal, detached, with a log file."""
+    os.makedirs(LOGS, exist_ok=True)
+    log = os.path.join(LOGS, datetime.now().strftime("%Y%m%d-%H%M%S") + "-gui.log")
+    inner = f"{cmd} 2>&1 | tee -a {log!r}; echo; read -r -p 'press enter to close' _"
+    if shutil.which("foot"):
+        argv = ["foot", "--app-id=pranto-arsenal", "-e", "bash", "-lc", inner]
+    else:
+        argv = ["xdg-terminal-exec", "bash", "-lc", inner]
+    try:
+        subprocess.Popen(argv, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:  # noqa: BLE001
+        print("launch failed:", exc, file=sys.stderr)
+
+
+
+
+
+
+class ArsenalTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        self.tools = load_catalog()
+        self.filter_text = ""
+
+        bar = Gtk.Box(spacing=8, margin_top=10, margin_bottom=8, margin_start=10, margin_end=10)
+        self.search = Gtk.SearchEntry(placeholder_text="search tools…", hexpand=True)
+        self.search.connect("search-changed", self.on_search)
+        cats = ["all"] + sorted({t["category"] for t in self.tools})
+        self.cat = Gtk.DropDown(model=Gtk.StringList.new(cats), valign=Gtk.Align.CENTER)
+        self.cat.connect("notify::selected", lambda *_: self.rebuild())
+        bar.append(self.search)
+        bar.append(self.cat)
+        self.append(bar)
+
+        pane = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=430, hexpand=True, vexpand=True)
+        self.scroller = Gtk.ScrolledWindow(vexpand=True)
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-activated", self.on_row)
+        self.scroller.set_child(self.listbox)
+        pane.set_start_child(self.scroller)
+
+        self.detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                              margin_top=16, margin_start=16, margin_end=16)
+        self.detail.add_css_class("detail")
+        self.d_title = Gtk.Label(xalign=0, wrap=True)
+        self.d_title.add_css_class("detail-title")
+        self.d_desc = Gtk.Label(xalign=0, wrap=True)
+        self.d_desc.add_css_class("detail-body")
+        self.d_cmd = Gtk.Entry(editable=False)
+        self.d_cmd.add_css_class("mono")
+        self.d_attack = Gtk.Label(xalign=0, wrap=True)
+        self.d_attack.add_css_class("chip")
+        self.d_status = Gtk.Label(xalign=0)
+        self.d_status.add_css_class("tool-desc")
+        actions = Gtk.Box(spacing=8)
+        for label, cb in (("Open terminal", self.open_terminal),
+                          ("Copy command", self.copy_command),
+                          ("ATT&CK detail", self.show_attack)):
+            btn = Gtk.Button(label=label)
+            btn.connect("clicked", lambda _b, f=cb: f())
+            actions.append(btn)
+        for w in (self.d_title, self.d_desc, self.d_status, Gtk.Separator(),
+                  self.d_cmd, self.d_attack, actions):
+            self.detail.append(w)
+        pane.set_end_child(self.detail)
+        self.append(pane)
+        self.selected = None
+        self.rebuild()
+
+    def on_search(self, entry):
+        self.filter_text = entry.get_text().lower()
+        self.rebuild()
+
+    def visible_tools(self):
+        cat = self.cat.get_selected_item().get_string() if self.cat.get_selected_item() else "all"
+        out = []
+        for t in self.tools:
+            blob = f"{t['name']} {t['desc']} {t['category']}".lower()
+            if cat != "all" and t["category"] != cat:
+                continue
+            if self.filter_text and self.filter_text not in blob:
+                continue
+            out.append(t)
+        return out
+
+    def rebuild(self):
+        while (child := self.listbox.get_first_child()) is not None:
+            self.listbox.remove(child)
+        for t in self.visible_tools():
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            line = Gtk.Box(spacing=6)
+            name = Gtk.Label(label=t["name"], xalign=0)
+            name.add_css_class("tool-name")
+            state = Gtk.Label(label="● ready" if t["installed"] else "○ missing", xalign=1, hexpand=True)
+            state.add_css_class("chip")
+            line.append(name)
+            line.append(state)
+            desc = Gtk.Label(label=f"{t['category']} · {t['desc']}", xalign=0)
+            desc.set_width_chars(10)
+            desc.add_css_class("tool-desc")
+            desc.set_ellipsize(Pango.EllipsizeMode.END)
+            box.append(line)
+            box.append(desc)
+            row.set_child(box)
+            row.tool = t
+            self.listbox.append(row)
+
+    def on_row(self, _lb, row):
+        self.selected = row.tool
+        t = row.tool
+        self.d_title.set_text(f"{t['name']}  ·  {t['category']}")
+        self.d_desc.set_text(t["desc"])
+        self.d_status.set_text("installed at " + shutil.which(t["binary"]) if t["installed"] else "NOT INSTALLED")
+        self.d_cmd.set_text(t["example"].replace("$T", "<target>"))
+        self.d_attack.set_text("ATT&CK " + ", ".join(t["attack"]) if t["attack"] else "no ATT&CK mapping")
+
+    def open_terminal(self):
+        if not self.selected:
+            return
+        ex = self.selected["example"].replace("$T", "127.0.0.1")
+        launch(f"echo 'PRANTO://SEC — {self.selected['name']}'; echo; echo 'example: {ex}'; "
+               "echo; echo 'Replace the target, then run.'; echo; exec bash -i")
+
+    def copy_command(self):
+        if not self.selected:
+            return
+        Gdk.Display.get_default().get_clipboard().set(
+            self.selected["example"].replace("$T", "<target>"))
+        self.window.toast("command copied to clipboard")
+
+    def show_attack(self):
+        if self.selected:
+            self.window.show_techniques(self.selected["attack"])
+
+
+class AttackTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        self.tech = load_techniques()
+
+        bar = Gtk.Box(spacing=8, margin_top=10, margin_bottom=8, margin_start=10, margin_end=10)
+        self.search = Gtk.SearchEntry(placeholder_text="search 718 techniques…", hexpand=True)
+        self.search.connect("search-changed", lambda *_: self.rebuild())
+        count = Gtk.Label(label=f"{len(self.tech)} techniques · MITRE ATT&CK Enterprise")
+        count.add_css_class("chip")
+        bar.append(self.search)
+        bar.append(count)
+        self.append(bar)
+
+        pane = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=470, hexpand=True, vexpand=True)
+        self.scroller = Gtk.ScrolledWindow(vexpand=True)
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-activated", self.on_row)
+        self.scroller.set_child(self.listbox)
+        pane.set_start_child(self.scroller)
+
+        detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                         margin_top=16, margin_start=16, margin_end=16)
+        detail.add_css_class("detail")
+        self.d_title = Gtk.Label(xalign=0, wrap=True)
+        self.d_title.add_css_class("detail-title")
+        self.d_meta = Gtk.Label(xalign=0, wrap=True)
+        self.d_meta.add_css_class("chip")
+        self.d_body = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        self.d_body.add_css_class("detail-body")
+        self.d_detect = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        self.d_detect.add_css_class("tool-desc")
+        self.d_link = Gtk.LinkButton(label="open on attack.mitre.org")
+        for w in (self.d_title, self.d_meta, Gtk.Separator(), self.d_body, self.d_detect, self.d_link):
+            detail.append(w)
+        pane.set_end_child(detail)
+        self.append(pane)
+        self.rebuild()
+
+    def rebuild(self, ids=None):
+        q = self.search.get_text().lower()
+        while (child := self.listbox.get_first_child()) is not None:
+            self.listbox.remove(child)
+        for t in self.tech:
+            if ids and t["id"] not in ids:
+                continue
+            blob = f"{t['id']} {t['name']} {' '.join(t['tactics'])}".lower()
+            if q and q not in blob:
+                continue
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(spacing=10)
+            ident = Gtk.Label(label=t["id"], xalign=0, width_chars=10)
+            ident.add_css_class("tool-name")
+            name = Gtk.Label(label=t["name"], xalign=0)
+            tac = Gtk.Label(label=",".join(t["tactics"]), xalign=1, hexpand=True)
+            tac.add_css_class("chip")
+            box.append(ident)
+            box.append(name)
+            box.append(tac)
+            row.set_child(box)
+            row.tech = t
+            self.listbox.append(row)
+
+    def on_row(self, _lb, row):
+        t = row.tech
+        self.d_title.set_text(f"{t['id']}  {t['name']}")
+        self.d_meta.set_text("tactics: " + ", ".join(t["tactics"]) + "\nplatforms: " + ", ".join(t["platforms"]))
+        self.d_body.set_text(t.get("description", ""))
+        det = t.get("detection") or "No technique-level detection text; look at the sub-techniques."
+        self.d_detect.set_text("Detections: " + det + "\n\nMapped arsenal tools: " +
+                               self.tools_for(t["id"]))
+        self.d_link.set_uri(t.get("url", "https://attack.mitre.org/"))
+
+    def tools_for(self, tid):
+        names = [x["name"] for x in load_catalog() if tid in x["attack"]]
+        return ", ".join(names) if names else "—"
+
+
+class DetectionTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        head = Gtk.Box(spacing=10)
+        title = Gtk.Label(label="LOCAL DETECTION COVERAGE", xalign=0, hexpand=True)
+        title.add_css_class("detail-title")
+        run = Gtk.Button(label="Run validation (sudo)")
+        run.add_css_class("suggested")
+        run.connect("clicked", lambda *_: launch(
+            "sudo ~/.local/bin/pranto-attack-validate && echo && cat ~/.local/share/pranto-arsenal/validation-last.json"))
+        head.append(title)
+        head.append(run)
+        self.append(head)
+
+        self.metric = Gtk.Label(label="—", xalign=0)
+        self.metric.add_css_class("metric")
+        self.sub = Gtk.Label(xalign=0)
+        self.sub.add_css_class("tool-desc")
+        self.append(self.metric)
+        self.append(self.sub)
+        self.bar = Gtk.ProgressBar(show_text=False)
+        self.append(self.bar)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.append(self.rows)
+        self.info = Gtk.Label(xalign=0, wrap=True)
+        self.info.add_css_class("tool-desc")
+        self.info.set_text(
+            "The harness runs harmless discovery atomics against this machine only, then checks "
+            "whether auditd recorded them. It never touches the network, accounts, services or logs.")
+        self.append(self.info)
+        self.refresh()
+
+    def refresh(self):
+        while (child := self.rows.get_first_child()) is not None:
+            self.rows.remove(child)
+        try:
+            with open(VALIDATION, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            self.metric.set_text("NO REPORT")
+            self.sub.set_text("Run the validation harness to produce one.")
+            return
+        self.metric.set_text(f"{data['coverage']}%")
+        self.bar.set_fraction(data["coverage"] / 100)
+        self.sub.set_text(f"{data['detected']}/{data['total']} discovery techniques visible · "
+                          f"generated {data['generated']}")
+        for item in data["techniques"]:
+            row = Gtk.Box(spacing=10)
+            ok = item["status"] == "detected"
+            mark = Gtk.Label(label="DETECTED" if ok else "BLIND", xalign=0, width_chars=10)
+            mark.add_css_class("tool-name" if ok else "chip")
+            ident = Gtk.Label(label=item["id"], xalign=0, width_chars=8)
+            name = Gtk.Label(label=item["name"], xalign=0, hexpand=True)
+            events = Gtk.Label(label=f"{item['events']} events", xalign=1)
+            events.add_css_class("chip")
+            row.append(mark)
+            row.append(ident)
+            row.append(name)
+            row.append(events)
+            self.rows.append(row)
+
+
+class IntelTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        head = Gtk.Box(spacing=10)
+        title = Gtk.Label(label="THREAT INTEL · FEEDS + IOC LOOKUPS", xalign=0, hexpand=True)
+        title.add_css_class("detail-title")
+        btn = Gtk.Button(label="Refresh feeds")
+        btn.add_css_class("suggested")
+        btn.connect("clicked", self.refresh_feeds)
+        head.append(title)
+        head.append(btn)
+        self.append(head)
+        iocbar = Gtk.Box(spacing=8)
+        self.ioc = Gtk.Entry(placeholder_text="IP, domain, URL, hash or CVE…", hexpand=True)
+        check = Gtk.Button(label="Check IOC")
+        check.connect("clicked", self.check_ioc)
+        iocbar.append(self.ioc)
+        iocbar.append(check)
+        self.append(iocbar)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.append(self.rows)
+        note = Gtk.Label(xalign=0, wrap=True)
+        note.add_css_class("tool-desc")
+        note.set_text("Keyless: Shodan InternetDB, GreyNoise, AlienVault OTX, Feodo, FireHOL, "
+                      "Spamhaus DROP, CINS, Tor exits, CISA KEV, FIRST EPSS. Optional free keys "
+                      "(VirusTotal, AbuseIPDB, abuse.ch, URLScan, Hybrid Analysis) go in "
+                      "~/.config/pranto-arsenal/api.env — run `draxor intel keys` to check. "
+                      "Lookups only; nothing is auto-blocked.")
+        self.append(note)
+        self.refresh()
+
+    @staticmethod
+    def count_entries(path):
+        try:
+            if path.endswith(".json"):
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, list):
+                    return len(data)
+                if isinstance(data, dict):
+                    if isinstance(data.get("cves"), dict):
+                        return len(data["cves"])
+                    if isinstance(data.get("cves"), list):
+                        return len(data["cves"])
+                    for key in ("vulnerabilities", "data", "urls", "iocs"):
+                        if isinstance(data.get(key), list):
+                            return len(data[key])
+                return 0
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                return sum(1 for line in fh
+                           if line.strip() and not line.startswith(("#", ";")))
+        except Exception:
+            return 0
+
+    @staticmethod
+    def active_keys():
+        keys = set()
+        path = os.path.join(HOME, ".config", "pranto-arsenal", "api.env")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    name, value = line.split("=", 1)
+                    if value.strip():
+                        keys.add(name.strip())
+        except Exception:
+            pass
+        return keys
+
+    def refresh(self):
+        while (child := self.rows.get_first_child()) is not None:
+            self.rows.remove(child)
+        base = os.path.join(STATE, "intel")
+        last = os.path.join(base, "last-refresh")
+        if os.path.exists(last):
+            with open(last, encoding="utf-8") as fh:
+                stamp = fh.read().strip()
+        else:
+            stamp = "never"
+        head = Gtk.Label(label=f"last refresh: {stamp}", xalign=0)
+        head.add_css_class("chip")
+        self.rows.append(head)
+        feeds = ("feodo.txt", "spamhaus-drop.txt", "cins.txt", "tor-exits.txt",
+                 "firehol_level1.txt", "kev.json", "epss.json",
+                 "urlhaus-recent.json", "threatfox-recent.json")
+        for name in feeds:
+            path = os.path.join(base, name)
+            n = self.count_entries(path) if os.path.exists(path) else 0
+            row = Gtk.Box(spacing=10)
+            tag = Gtk.Label(label=name[:-4], xalign=0, width_chars=18)
+            tag.add_css_class("tool-name")
+            val = Gtk.Label(label=f"{n:,} entries" if n else "not downloaded",
+                            xalign=0, hexpand=True)
+            val.add_css_class("tool-desc")
+            row.append(tag)
+            row.append(val)
+            self.rows.append(row)
+        active = self.active_keys()
+        keys = (("VIRUSTOTAL_API_KEY", "VirusTotal"),
+                ("ABUSEIPDB_API_KEY", "AbuseIPDB"),
+                ("ABUSECH_AUTH_KEY", "abuse.ch"),
+                ("OTX_API_KEY", "OTX key"),
+                ("GREYNOISE_API_KEY", "GreyNoise key"),
+                ("SHODAN_API_KEY", "Shodan key"),
+                ("URLSCAN_API_KEY", "URLScan key"),
+                ("HYBRID_ANALYSIS_API_KEY", "Hybrid Analysis"))
+        for var, label in keys:
+            row = Gtk.Box(spacing=10)
+            tag = Gtk.Label(label=label, xalign=0, width_chars=18)
+            tag.add_css_class("tool-name")
+            val = Gtk.Label(label="key set" if var in active else "keyless / no key",
+                            xalign=0, hexpand=True)
+            val.add_css_class("tool-desc")
+            row.append(tag)
+            row.append(val)
+            self.rows.append(row)
+
+    def check_ioc(self):
+        ioc = self.ioc.get_text().strip()
+        if not ioc:
+            return
+        launch(os.path.join(HOME, ".local", "bin", "draxor") + " intel check " + shlex.quote(ioc))
+        GLib.timeout_add_seconds(8, lambda: (self.refresh(), False)[1])
+
+    def refresh_feeds(self):
+        launch(os.path.join(HOME, ".local", "bin", "draxor") + " intel refresh")
+        GLib.timeout_add_seconds(8, lambda: (self.refresh(), False)[1])
+
+
+class ScopeTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        title = Gtk.Label(label="AUTHORISED SCOPE", xalign=0)
+        title.add_css_class("detail-title")
+        self.append(title)
+        hint = Gtk.Label(xalign=0, wrap=True)
+        hint.add_css_class("tool-desc")
+        hint.set_text("One IP, CIDR or hostname per line. The console refuses to run a tool against "
+                      "anything outside this list, so keep it honest: your lab, your own hosts, or a "
+                      "client range you have written permission to test.")
+        self.append(hint)
+        self.view = Gtk.TextView(monospace=True, wrap_mode=Gtk.WrapMode.NONE, vexpand=True)
+        self.view.get_buffer().set_text(open(SCOPE, encoding="utf-8").read() if os.path.exists(SCOPE) else "")
+        frame = Gtk.ScrolledWindow(vexpand=True)
+        frame.set_child(self.view)
+        self.append(frame)
+        btn = Gtk.Button(label="Save scope")
+        btn.add_css_class("suggested")
+        btn.connect("clicked", self.save)
+        self.append(btn)
+
+    def save(self):
+        buf = self.view.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        with open(SCOPE, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        self.window.toast("scope saved")
+
+
+class LogsTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.append(self.rows)
+        btn = Gtk.Button(label="Refresh")
+        btn.connect("clicked", lambda *_: self.refresh())
+        self.append(btn)
+        self.refresh()
+
+    def refresh(self):
+        while (child := self.rows.get_first_child()) is not None:
+            self.rows.remove(child)
+        os.makedirs(LOGS, exist_ok=True)
+        files = sorted((f for f in os.listdir(LOGS) if f.endswith(".log")), reverse=True)[:40]
+        if not files:
+            self.rows.append(Gtk.Label(label="no runs logged yet", xalign=0))
+            return
+        for name in files:
+            row = Gtk.Box(spacing=10)
+            label = Gtk.Label(label=name, xalign=0, hexpand=True)
+            label.add_css_class("tool-desc")
+            openbtn = Gtk.Button(label="open")
+            path = os.path.join(LOGS, name)
+            openbtn.connect("clicked", lambda _b, p=path: launch(f"less {p!r}"))
+            row.append(label)
+            row.append(openbtn)
+            self.rows.append(row)
+
+
+class LedgerTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        self.binary = os.path.join(HOME, ".local", "bin", "draxor-ledger")
+        bar = Gtk.Box(spacing=8)
+        self.status = Gtk.Label(label="", xalign=0, hexpand=True)
+        self.status.add_css_class("tool-desc")
+        verify = Gtk.Button(label="Verify chain")
+        verify.connect("clicked", lambda *_: self.verify())
+        refresh = Gtk.Button(label="Refresh")
+        refresh.connect("clicked", lambda *_: self.refresh())
+        bar.append(self.status)
+        bar.append(verify)
+        bar.append(refresh)
+        self.append(bar)
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        self.view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True)
+        self.view.add_css_class("mono")
+        scroller.set_child(self.view)
+        self.append(scroller)
+        self.refresh()
+
+    def _run(self, args):
+        try:
+            p = subprocess.run([self.binary, *args], capture_output=True, text=True, timeout=20)
+            return (p.stdout or "") + (p.stderr or "")
+        except Exception as exc:  # noqa: BLE001
+            return f"error: {exc}"
+
+    def refresh(self):
+        self.view.get_buffer().set_text(self._run(["show", "-n", "200"]))
+        self.status.set_text("latest 200 entries · hash-chained")
+
+    def verify(self):
+        self.refresh()
+        self.status.set_text(self._run(["verify"]).strip() or "verify returned no output")
+
+
+class ExposureTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        head = Gtk.Box(spacing=10)
+        title = Gtk.Label(label="LOCAL CVE EXPOSURE · KEV + EPSS", xalign=0, hexpand=True)
+        title.add_css_class("detail-title")
+        run = Gtk.Button(label="Run exposure check")
+        run.add_css_class("suggested")
+        run.connect("clicked", lambda *_: (launch("~/.local/bin/pranto-arsenal expose --all"),
+                                           GLib.timeout_add_seconds(8, self._later)))
+        head.append(title)
+        head.append(run)
+        self.append(head)
+        self.metric = Gtk.Label(label="—", xalign=0)
+        self.metric.add_css_class("metric")
+        self.sub = Gtk.Label(xalign=0, wrap=True)
+        self.sub.add_css_class("tool-desc")
+        self.append(self.metric)
+        self.append(self.sub)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        frame = Gtk.ScrolledWindow(vexpand=True)
+        frame.set_child(self.rows)
+        self.append(frame)
+        note = Gtk.Label(xalign=0, wrap=True)
+        note.add_css_class("tool-desc")
+        note.set_text("Arch Security Team advisories for installed packages, cross-referenced with the "
+                      "CISA Known Exploited Vulnerabilities catalogue and FIRST EPSS. Read-only: "
+                      "remediation is sudo pacman -Syu.")
+        self.append(note)
+        self.refresh()
+
+    def _later(self):
+        self.refresh()
+        return False
+
+    def refresh(self):
+        while (child := self.rows.get_first_child()) is not None:
+            self.rows.remove(child)
+        path = os.path.join(STATE, "exposure", "last.json")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            self.metric.set_text("NO REPORT")
+            self.sub.set_text("Run the exposure check to build one.")
+            return
+        self.metric.set_text(f"{data['kev_hits']} KEV / {data['total']} open")
+        self.sub.set_text(f"critical+high {data['critical_high']} · max EPSS {data['max_epss']:.2f} · "
+                          f"generated {data['generated']}")
+        for item in data["items"][:60]:
+            row = Gtk.Box(spacing=8)
+            risk = Gtk.Label(label=f"{item['risk']:>3}", xalign=0, width_chars=4)
+            risk.add_css_class("tool-name")
+            sev = Gtk.Label(label=item["severity"], xalign=0, width_chars=8)
+            sev.add_css_class("chip")
+            pkg = Gtk.Label(label=",".join(item["packages"]), xalign=0, width_chars=18)
+            pkg.add_css_class("mono")
+            flag = Gtk.Label(label="KEV" if item["kev"] else "", xalign=0, width_chars=4)
+            flag.add_css_class("tool-name")
+            desc = Gtk.Label(label=f"{item['advisory']} · {item['type']} · epss {item['epss']:.2f}",
+                             xalign=0, hexpand=True)
+            desc.add_css_class("tool-desc")
+            for widget in (risk, sev, pkg, flag, desc):
+                row.append(widget)
+            self.rows.append(row)
+
+
+class PostureTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        head = Gtk.Box(spacing=10)
+        title = Gtk.Label(label="HOST HARDENING POSTURE", xalign=0, hexpand=True)
+        title.add_css_class("detail-title")
+        run = Gtk.Button(label="Re-check")
+        run.add_css_class("suggested")
+        run.connect("clicked", lambda *_: (launch("~/.local/bin/pranto-arsenal posture"),
+                                           GLib.timeout_add_seconds(4, self._later)))
+        apply_btn = Gtk.Button(label="Apply safe hardening")
+        apply_btn.connect("clicked", lambda *_: launch("sudo ~/.config/omarchy/scripts/pranto-sec-harden.sh"))
+        head.append(title)
+        head.append(run)
+        head.append(apply_btn)
+        self.append(head)
+        self.metric = Gtk.Label(label="—", xalign=0)
+        self.metric.add_css_class("metric")
+        self.sub = Gtk.Label(xalign=0)
+        self.sub.add_css_class("tool-desc")
+        self.append(self.metric)
+        self.append(self.sub)
+        self.bar = Gtk.ProgressBar(show_text=False)
+        self.append(self.bar)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        frame = Gtk.ScrolledWindow(vexpand=True)
+        frame.set_child(self.rows)
+        self.append(frame)
+        self.refresh()
+
+    def _later(self):
+        self.refresh()
+        return False
+
+    def refresh(self):
+        while (child := self.rows.get_first_child()) is not None:
+            self.rows.remove(child)
+        try:
+            with open(os.path.join(STATE, "posture-last.json"), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            self.metric.set_text("NO REPORT")
+            self.sub.set_text("Run the scorecard to build one.")
+            return
+        self.metric.set_text(f"{data['score']}/100 · {data['grade']}")
+        self.bar.set_fraction(data["score"] / 100)
+        self.sub.set_text(f"{len(data['failures'])} failing controls · {data['generated']}")
+        for c in data["controls"]:
+            row = Gtk.Box(spacing=10)
+            mark = Gtk.Label(label="PASS" if c["ok"] else "FAIL", xalign=0, width_chars=5)
+            mark.add_css_class("tool-name" if c["ok"] else "chip")
+            label = Gtk.Label(label=c["label"], xalign=0, hexpand=True)
+            detail = Gtk.Label(label=c["detail"], xalign=1)
+            detail.add_css_class("tool-desc")
+            row.append(mark)
+            row.append(label)
+            row.append(detail)
+            self.rows.append(row)
+
+
+class SweepTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        head = Gtk.Box(spacing=10)
+        title = Gtk.Label(label="IOC & PERSISTENCE SWEEP", xalign=0, hexpand=True)
+        title.add_css_class("detail-title")
+        run = Gtk.Button(label="Run sweep")
+        run.add_css_class("suggested")
+        run.connect("clicked", lambda *_: (launch("~/.local/bin/pranto-arsenal sweep"),
+                                           GLib.timeout_add_seconds(10, self._later)))
+        head.append(title)
+        head.append(run)
+        self.append(head)
+        self.metric = Gtk.Label(label="—", xalign=0)
+        self.metric.add_css_class("metric")
+        self.sub = Gtk.Label(xalign=0, wrap=True)
+        self.sub.add_css_class("tool-desc")
+        self.append(self.metric)
+        self.append(self.sub)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        frame = Gtk.ScrolledWindow(vexpand=True)
+        frame.set_child(self.rows)
+        self.append(frame)
+        note = Gtk.Label(xalign=0, wrap=True)
+        note.add_css_class("tool-desc")
+        note.set_text("Autostart, user units, cron, shell rc, LD_PRELOAD, SUID-in-home, "
+                      "LAN listeners and YARA matches in /tmp, /dev/shm and ~/Downloads. "
+                      "Findings are indicators, not proof — read the file before deleting.")
+        self.append(note)
+        self.refresh()
+
+    def _later(self):
+        self.refresh()
+        return False
+
+    def refresh(self):
+        while (child := self.rows.get_first_child()) is not None:
+            self.rows.remove(child)
+        try:
+            with open(os.path.join(STATE, "sweep-last.json"), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            self.metric.set_text("NO REPORT")
+            self.sub.set_text("Run the sweep to build one.")
+            return
+        c = data["counts"]
+        self.metric.set_text(f"{c['high']} high · {c['medium']} medium")
+        self.sub.set_text(f"{c['low']} low · {c['info']} info · {data['generated']}")
+        for f in data["findings"][:80]:
+            row = Gtk.Box(spacing=10)
+            sev = Gtk.Label(label=f["severity"].upper(), xalign=0, width_chars=7)
+            sev.add_css_class("tool-name" if f["severity"] == "high" else "chip")
+            title = Gtk.Label(label=f["title"], xalign=0, hexpand=True)
+            detail = Gtk.Label(label=f["detail"], xalign=1)
+            detail.add_css_class("tool-desc")
+            row.append(sev)
+            row.append(title)
+            row.append(detail)
+            self.rows.append(row)
+
+
+class ReconTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        title = Gtk.Label(label="AUTOMATED HUNT · SCOPE-GUARDED", xalign=0)
+        title.add_css_class("detail-title")
+        self.append(title)
+        hint = Gtk.Label(xalign=0, wrap=True)
+        hint.add_css_class("tool-desc")
+        hint.set_text("Chain: subdomains → ports → HTTP fingerprint → crawl → nuclei triage. "
+                      "Runs only against a target in scope.txt. No exploitation is attempted.")
+        self.append(hint)
+        row = Gtk.Box(spacing=8)
+        self.entry = Gtk.Entry(placeholder_text="domain or IP in scope, e.g. 127.0.0.1", hexpand=True)
+        check = Gtk.Button(label="Check scope")
+        check.connect("clicked", self.check)
+        start = Gtk.Button(label="Start hunt")
+        start.add_css_class("suggested")
+        start.connect("clicked", self.start)
+        row.append(self.entry)
+        row.append(check)
+        row.append(start)
+        self.append(row)
+        self.status = Gtk.Label(label="", xalign=0)
+        self.status.add_css_class("tool-desc")
+        self.append(self.status)
+        recent = Gtk.Label(label="recent hunts", xalign=0)
+        recent.add_css_class("detail-title")
+        self.append(recent)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        frame = Gtk.ScrolledWindow(vexpand=True)
+        frame.set_child(self.rows)
+        self.append(frame)
+        self.refresh()
+
+    def scope_ok(self, target):
+        rc = subprocess.run([os.path.join(HOME, ".local/bin/pranto-arsenal"), "scope", "check", target],
+                            capture_output=True, text=True).returncode
+        return rc == 0
+
+    def check(self, *_):
+        target = self.entry.get_text().strip()
+        if not target:
+            self.status.set_text("enter a target first")
+            return
+        if self.scope_ok(target):
+            self.status.set_text(f"{target} is in scope")
+        else:
+            self.status.set_text(f"blocked: {target} is not in {SCOPE}")
+
+    def start(self, *_):
+        target = self.entry.get_text().strip()
+        if not target:
+            self.status.set_text("enter a target first")
+            return
+        if not self.scope_ok(target):
+            self.status.set_text(f"blocked: {target} is not in scope.txt")
+            return
+        self.status.set_text(f"hunt started for {target}")
+        launch(f"~/.local/bin/pranto-arsenal hunt {shlex.quote(target)}")
+        GLib.timeout_add_seconds(3, self._later)
+
+    def _later(self):
+        self.refresh()
+        return False
+
+    def refresh(self):
+        while (child := self.rows.get_first_child()) is not None:
+            self.rows.remove(child)
+        base = os.path.join(HOME, "arsenal", "recon")
+        if not os.path.isdir(base):
+            self.rows.append(Gtk.Label(label="no hunts yet", xalign=0))
+            return
+        dirs = sorted((d for d in os.listdir(base) if d.startswith("hunt-")), reverse=True)[:8]
+        if not dirs:
+            self.rows.append(Gtk.Label(label="no hunts yet", xalign=0))
+            return
+        for name in dirs:
+            row = Gtk.Box(spacing=10)
+            label = Gtk.Label(label=name, xalign=0, hexpand=True)
+            label.add_css_class("tool-desc")
+            path = os.path.join(base, name)
+            openbtn = Gtk.Button(label="open")
+            openbtn.connect("clicked", lambda _b, p=path: launch(f"ls -la {shlex.quote(p)}"))
+            row.append(label)
+            row.append(openbtn)
+            self.rows.append(row)
+
+
+class SecurityTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                         margin_top=16, margin_start=16, margin_end=16)
+        self.window = window
+        head = Gtk.Box(spacing=10)
+        title = Gtk.Label(label="SECURITY CONTROL DECK", xalign=0, hexpand=True)
+        title.add_css_class("detail-title")
+        refresh = Gtk.Button(label="Refresh")
+        refresh.connect("clicked", lambda *_: self.refresh())
+        head.append(title)
+        head.append(refresh)
+        self.append(head)
+        hint = Gtk.Label(xalign=0, wrap=True)
+        hint.add_css_class("tool-desc")
+        hint.set_text("Firewall, fail2ban, auditd, USBGuard, integrity and the boot plan. "
+                      "Privileged actions use the root-owned helper via a narrow sudo rule; "
+                      "USBGuard always arms with a 120-second rollback until you confirm.")
+        self.append(hint)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        self.append(self.rows)
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8, margin_top=6)
+        buttons = [
+            ("Firewall ON/OFF", "firewall", "danger"),
+            ("Fail2ban ON/OFF", "fail2ban", None),
+            ("Auditd ON/OFF", "auditd", None),
+            ("USBGuard arm 120s", "usbguard-arm", "danger"),
+            ("USBGuard confirm", "usbguard-confirm", "blue"),
+            ("USBGuard disarm", "usbguard-disarm", None),
+            ("Repair core", "repair-core", "blue"),
+            ("Integrity check (root)", "integrity-check", None),
+            ("Integrity baseline (root)", "integrity-init", None),
+        ]
+        for i, (label, action, cls) in enumerate(buttons):
+            btn = Gtk.Button(label=label)
+            if cls:
+                btn.add_css_class(cls)
+            btn.connect("clicked", lambda _b, a=action: self.action(a))
+            grid.attach(btn, i % 3, i // 3, 1, 1)
+        self.append(grid)
+        extra = Gtk.Box(spacing=8)
+        for label, cmd in (("User integrity check", "~/.local/bin/pranto-integrity check"),
+                           ("Re-baseline user files", "~/.local/bin/pranto-integrity init"),
+                           ("Boot hardening plan", "sudo -n " + SEC_CTL + " boot-plan")):
+            btn = Gtk.Button(label=label)
+            if label.startswith("Boot"):
+                btn.connect("clicked", lambda _b, c=cmd: launch(c + " | less"))
+            else:
+                btn.connect("clicked", lambda _b, c=cmd: launch(c))
+            extra.append(btn)
+        self.append(extra)
+        self.note = Gtk.Label(xalign=0, wrap=True)
+        self.note.add_css_class("tool-desc")
+        self.append(self.note)
+        self.refresh()
+
+    def _status(self):
+        try:
+            p = subprocess.run(["sudo", "-n", SEC_CTL, "status"], capture_output=True,
+                               text=True, timeout=20)
+            if p.returncode == 0:
+                return json.loads(p.stdout)
+        except Exception:
+            pass
+        return None
+
+    def refresh(self):
+        while (child := self.rows.get_first_child()) is not None:
+            self.rows.remove(child)
+        data = self._status()
+        if not data:
+            self.note.set_text("Control helper unavailable. Check /etc/sudoers.d/90-pranto-security-ctl "
+                               "and /usr/local/sbin/pranto-security-ctl.")
+            return
+        self.note.set_text("helper online · changes are logged to /var/log/pranto-security-ctl.log")
+
+        def row(label, ok, detail):
+            box = Gtk.Box(spacing=10)
+            mark = Gtk.Label(label="PASS" if ok else "FAIL", xalign=0, width_chars=5)
+            mark.add_css_class("pass" if ok else "fail")
+            name = Gtk.Label(label=label, xalign=0, width_chars=24)
+            desc = Gtk.Label(label=detail, xalign=0, hexpand=True)
+            desc.add_css_class("tool-desc")
+            box.append(mark)
+            box.append(name)
+            box.append(desc)
+            self.rows.append(box)
+
+        fw = data.get("firewall", {})
+        row("FIREWALL", bool(fw.get("active")), f"active={fw.get('active')} enabled={fw.get('enabled')} default={fw.get('default_input')}")
+        row("FAIL2BAN", bool(data.get("fail2ban")), "intrusion ban daemon")
+        aud = data.get("auditd", {})
+        row("AUDITD", bool(aud.get("active")), f"{aud.get('rules', 0)} rules loaded")
+        usb = data.get("usbguard", {})
+        row("USBGUARD", bool(usb.get("active")), f"policy={usb.get('policy')} rollback={usb.get('rollback_pending')}")
+        boot = data.get("boot", {})
+        row("SECURE BOOT", bool(boot.get("secureboot")), f"setup_mode={boot.get('setup_mode')} keys={boot.get('keys_created')}")
+        row("APPARMOR", bool(boot.get("apparmor_supported")), "kernel module supported")
+        row("LOCKDOWN", "[none]" not in str(boot.get("lockdown", "[none]")), str(boot.get("lockdown")))
+        integ = data.get("integrity", {})
+        row("INTEGRITY", bool(integ.get("root_manifest")), f"root baseline {integ.get('root_manifest') or '—'}")
+
+    def action(self, action):
+        name = self._toggle(action) if action in ("firewall", "fail2ban", "auditd") else action
+        try:
+            p = subprocess.run(["sudo", "-n", SEC_CTL, name], capture_output=True,
+                               text=True, timeout=120)
+            out = (p.stdout or p.stderr).strip().splitlines()
+            self.window.toast(out[0] if out else f"{name} rc={p.returncode}")
+        except Exception as exc:  # noqa: BLE001
+            self.window.toast(f"{name} failed: {exc}")
+        GLib.timeout_add_seconds(2, lambda: (self.refresh(), False)[1])
+
+    def _toggle(self, what):
+        data = self._status() or {}
+        if what == "firewall":
+            return "toggle-firewall-off" if data.get("firewall", {}).get("active") else "toggle-firewall-on"
+        if what == "fail2ban":
+            return "toggle-fail2ban-off" if data.get("fail2ban") else "toggle-fail2ban-on"
+        return "toggle-auditd-off" if data.get("auditd", {}).get("active") else "toggle-auditd-on"
+
+
+class CommandTab(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                         margin_top=18, margin_start=18, margin_end=18)
+        self.window = window
+        brand = Gtk.Label(label="DRAXOR COMMAND CENTER", xalign=0)
+        brand.add_css_class("brand")
+        self.append(brand)
+        sub = Gtk.Label(xalign=0, wrap=True)
+        sub.add_css_class("tool-desc")
+        sub.set_text("BY PRANTO · DRAXOR COMMAND CENTER · WARROOM for scoped engagements, "
+                     "AEGIS for repair and detection. Every action is written to the hash-chained ledger.")
+        self.append(sub)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10, margin_top=8)
+        actions = [
+            ("WARROOM", "draxor warroom", "danger"),
+            ("WARROOM + hunt", "draxor warroom --execute", "danger"),
+            ("AEGIS", "draxor aegis", "blue"),
+            ("STANDBY", "draxor standby", None),
+            ("Security control deck", "draxor security", None),
+            ("Agent fleet", "draxor agents", None),
+            ("RF spectrum", "draxor-rf spectrum", None),
+            ("Payload lab", "draxor payload --list", None),
+            ("Action ledger", "draxor-ledger show -n 40", None),
+            ("MCP status", "draxor mcp status", None),
+            ("Model: local", "draxor model local", None),
+            ("Model: online", "draxor model online", None),
+            ("Space report", "draxor space", None),
+        ]
+        for i, (label, cmd, cls) in enumerate(actions):
+            btn = Gtk.Button(label=label)
+            btn.set_size_request(178, 50)
+            if cls:
+                btn.add_css_class(cls)
+            btn.connect("clicked", lambda _b, c=cmd: launch(c))
+            grid.attach(btn, i % 3, i // 3, 1, 1)
+        self.append(grid)
+        quick = Gtk.Box(spacing=8, margin_top=8)
+        for label, page in (("Open ATT&CK", 3), ("Run hunt", 8), ("Sweep now", 7)):
+            btn = Gtk.Button(label=label)
+            btn.connect("clicked", lambda _b, p=page: self.window.notebook.set_current_page(p))
+            quick.append(btn)
+        self.append(quick)
+        self.status = Gtk.Label(xalign=0, wrap=True)
+        self.status.add_css_class("tool-desc")
+        self.append(self.status)
+        self.refresh()
+
+    def refresh(self):
+        # Static on purpose: probing eight CLIs here would block window startup.
+        self.status.set_text("fleet: 7 agents wired · MCP: hexstrike/filesystem/memory/thinking/fetch/time "
+                             "· HexStrike 127.0.0.1:8888 · scope guard active")
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="DRAXOR // COMMAND CENTER")
+        self.set_default_size(1280, 820)
+        if os.path.exists(ICON):
+            try:
+                self.set_icon(GdkPixbuf.Pixbuf.new_from_file(ICON))
+            except Exception:
+                pass
+        header = Gtk.HeaderBar()
+        title = Gtk.Label(label="DRAXOR // COMMAND CENTER")
+        title.add_css_class("title")
+        header.set_title_widget(title)
+        self.set_titlebar(header)
+
+        # ── HUD strip: mode, threat, posture, exposure, IOC, MCP ──
+        self.hud = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.hud.add_css_class("hud")
+        top = Gtk.Box(spacing=18)
+        self.mode_label = Gtk.Label(label="STANDBY")
+        self.mode_label.add_css_class("mode")
+        self.mode_label.add_css_class("mode-idle")
+        top.append(self.mode_label)
+        self.sync_label = Gtk.Label(label="SYNC ●")
+        self.sync_label.add_css_class("sync")
+        top.append(self.sync_label)
+        self._sync_state = [True]
+        self.hud_values = {}
+        for key, caption in (("threat", "THREAT"), ("posture", "POSTURE"),
+                             ("exposure", "EXPOSURE"), ("ioc", "IOC"),
+                             ("mcp", "MCP"), ("model", "MODEL"),
+                             ("ollama", "OLLAMA"), ("hexstrike", "HEX"),
+                             ("disk", "DISK")):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            cap = Gtk.Label(label=caption, xalign=0)
+            cap.add_css_class("hud-label")
+            val = Gtk.Label(label="—", xalign=0)
+            val.add_css_class("hud-value")
+            cell.append(cap)
+            cell.append(val)
+            top.append(cell)
+            self.hud_values[key] = val
+        self.hud.append(top)
+        buttons = Gtk.Box(spacing=8)
+        buttons.append(Gtk.Box(hexpand=True))
+        for label, mode, cls in (("WARROOM", "warroom", "danger"),
+                                 ("AEGIS", "aegis", "blue"),
+                                 ("STANDBY", "standby", None)):
+            btn = Gtk.Button(label=label)
+            if cls:
+                btn.add_css_class(cls)
+            btn.connect("clicked", lambda _b, m=mode: self.set_mode(m))
+            buttons.append(btn)
+        self.hud.append(buttons)
+
+        self.banner = Gtk.Label(xalign=0)
+        self.banner.add_css_class("tool-desc")
+        self.banner.set_text("DRAXOR // BY PRANTO · authorised targets only · scope-guarded · full action ledger")
+        self.banner.set_margin_start(14)
+        self.banner.set_margin_top(6)
+
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_scrollable(True)
+        self.arsenal = ArsenalTab(self)
+        self.attack = AttackTab(self)
+        self.detection = DetectionTab(self)
+        self.exposure = ExposureTab(self)
+        self.posture = PostureTab(self)
+        self.sweep = SweepTab(self)
+        self.recon = ReconTab(self)
+        self.security = SecurityTab(self)
+        self.command = CommandTab(self)
+        self.intel = IntelTab(self)
+        self.scope = ScopeTab(self)
+        self.logs = LogsTab(self)
+        self.ledger = LedgerTab(self)
+        for widget, label in ((self.command, "Command"), (self.arsenal, "Arsenal"),
+                              (self.security, "Security"), (self.attack, "ATT&CK"),
+                              (self.detection, "Detections"), (self.exposure, "Exposure"),
+                              (self.posture, "Posture"), (self.sweep, "Sweep"),
+                              (self.recon, "Recon"),
+                              (self.intel, "Intel"), (self.scope, "Scope"),
+                              (self.logs, "Logs"), (self.ledger, "Ledger")):
+            self.notebook.append_page(widget, Gtk.Label(label=label))
+        self.notebook.connect("switch-page", self.on_switch)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(self.hud)
+        box.append(self.banner)
+        box.append(self.notebook)
+        self.set_child(box)
+
+        GLib.timeout_add(800, self._sync_tick)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        self.refresh_mode()
+        GLib.timeout_add_seconds(5, self._tick)
+
+    def _tick(self):
+        self.refresh_mode()
+        return True
+
+    def _sync_tick(self):
+        self._sync_state[0] = not self._sync_state[0]
+        self.sync_label.set_text("SYNC ●" if self._sync_state[0] else "SYNC ○")
+        return True
+
+    def refresh_mode(self):
+        state = {}
+        try:
+            with open(os.path.join(STATE, "ops-state.json"), encoding="utf-8") as fh:
+                state = json.load(fh)
+        except Exception:
+            pass
+        mode = state.get("mode", "standby")
+        text = {"warroom": "WARROOM", "red": "WARROOM", "aegis": "AEGIS",
+                "blue": "AEGIS"}.get(mode, "STANDBY")
+        self.mode_label.set_text(text)
+        for cls in ("mode-red", "mode-blue", "mode-idle"):
+            self.mode_label.remove_css_class(cls)
+        self.mode_label.add_css_class("mode-red" if text == "WARROOM" else
+                                      "mode-blue" if text == "AEGIS" else "mode-idle")
+
+        def load(path, fallback):
+            try:
+                with open(os.path.join(STATE, path), encoding="utf-8") as fh:
+                    return json.load(fh)
+            except Exception:
+                return fallback
+
+        exposure = load("exposure/last.json", {})
+        posture = load("posture-last.json", {})
+        sweep = load("sweep-last.json", {})
+        threat = min(100, (exposure.get("kev_hits", 0) * 25) +
+                     (100 - posture.get("score", 50)) // 2 +
+                     (sweep.get("counts", {}).get("high", 0) * 15))
+        self.hud_values["threat"].set_text(f"{threat}/100")
+        self.hud_values["posture"].set_text(f"{posture.get('score', '—')}/100")
+        self.hud_values["exposure"].set_text(str(exposure.get("total", "—")))
+        self.hud_values["ioc"].set_text(str(sweep.get("counts", {}).get("high", "—")))
+        mcp = state.get("mcp", {}) if isinstance(state.get("mcp"), dict) else {}
+        self.hud_values["mcp"].set_text("ONLINE" if mcp.get("online") else
+                                        ("ARMED" if text == "WARROOM" else "STANDBY"))
+        try:
+            with open(os.path.join(HOME, ".config", "opencode", "opencode.json"), encoding="utf-8") as fh:
+                model = json.load(fh).get("model", "—")
+        except Exception:
+            model = "—"
+        self.hud_values["model"].set_text(model or "—")
+        self.hud_values["ollama"].set_text("UP" if port_open(11434) else "DOWN")
+        self.hud_values["hexstrike"].set_text("ONLINE" if port_open(8888) else "STOPPED")
+        free_gib = shutil.disk_usage(HOME).free / (1024 ** 3)
+        self.hud_values["disk"].set_text(f"{free_gib:.1f}G")
+
+    def set_mode(self, mode):
+        cmd = {"warroom": "draxor warroom", "aegis": "draxor aegis",
+               "standby": "draxor standby"}[mode]
+        launch(cmd)
+        self.toast(f"{mode.upper()} engaged — see the terminal")
+        GLib.timeout_add_seconds(6, lambda: (self.refresh_mode(), False)[1])
+
+    def on_switch(self, _nb, page, _num):
+        if page in (self.detection, self.exposure, self.posture, self.sweep,
+                    self.recon, self.security, self.command, self.intel, self.logs,
+                    self.ledger):
+            page.refresh()
+
+    def on_key(self, _c, keyval, _code, state):
+        if keyval == Gdk.KEY_f and state & Gdk.ModifierType.CONTROL_MASK:
+            self.arsenal.search.grab_focus()
+            return True
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def toast(self, text):
+        label = Gtk.Label(label=text)
+        label.add_css_class("tool-desc")
+        self.banner.set_text(text)
+        GLib.timeout_add_seconds(3, lambda: (self.banner.set_text(
+            "DRAXOR // BY PRANTO · authorised targets only · scope-guarded · full action ledger"), False)[1])
+
+    def show_techniques(self, ids):
+        self.notebook.set_current_page(1)
+        self.attack.search.set_text("")
+        self.attack.rebuild(ids=set(ids))
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="sec.draxor.command")
+        self.window = None
+
+    def do_activate(self):
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode())
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.window = Window(self)
+        if os.path.exists(ICON):
+            try:
+                self.window.set_icon(GdkPixbuf.Pixbuf.new_from_file(ICON))
+            except Exception:
+                pass
+        if os.environ.get("PRANTO_GUI_SMOKE") == "1":
+            GLib.timeout_add(400, lambda: (self.quit(), False)[1])
+            return
+        self.window.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

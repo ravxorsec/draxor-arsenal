@@ -1,0 +1,9 @@
+[Unit]
+Description=PRANTO://SEC local CVE exposure (Arch advisories x CISA KEV x EPSS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pranto-expose --notify
+Nice=10

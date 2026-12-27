@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "server": {
+    "unit": "pranto-hexstrike.service",
+    "host": "127.0.0.1",
+    "port": 8888,
+    "health": "http://127.0.0.1:8888/health"
+  },
+  "servers": {
+    "hexstrike": {
+      "kind": "stdio",
+      "command": "/home/eap/arsenal/hexstrike/.venv/bin/python",
+      "args": ["/home/eap/arsenal/hexstrike/hexstrike_mcp.py", "--server", "http://127.0.0.1:8888"],
+      "role": "offensive tool orchestration (150+ tools, loopback API)"
+    },
+    "filesystem": {
+      "kind": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/eap/arsenal", "/home/eap/Projects"],
+      "role": "scoped file access for evidence and reports"
+    },
+    "memory": {
+      "kind": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-memory"],
+      "role": "persistent engagement knowledge graph"
+    },
+    "sequential-thinking": {
+      "kind": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+      "role": "structured multi-step planning"
+    },
+    "fetch": {
+      "kind": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-fetch"],
+      "role": "CVE and advisory retrieval"
+    },
+    "time": {
+      "kind": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-time"],
+      "role": "engagement timeline normalisation"
+    }
+  }
+}

@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+import subprocess, sys, shutil, os, json
+from pathlib import Path
+
+def sh(cmd, timeout=5):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except Exception:
+        return 1, "", ""
+
+def audit():
+    lines = []
+    rc, out, err = sh(["df", "-h", "/"])
+    if rc == 0 and out.strip():
+        lines.append("disk: " + out.strip().splitlines()[-1])
+    pkgs = []
+    orphans = []
+    if shutil.which("pacman"):
+        rc, out, err = sh(["pacman", "-Q"])
+        if rc == 0:
+            pkgs = [l.split()[0] for l in out.splitlines() if l.strip()]
+        rc, out, err = sh(["pacman", "-Qdt"])
+        if rc == 0 and out.strip():
+            orphans = [l.split()[0] for l in out.strip().splitlines() if l.strip()]
+    else:
+        rc, out, err = sh(["dpkg", "-l"])
+        if rc == 0:
+            pkgs = [l.split()[1] for l in out.splitlines() if len(l.split()) >= 2 and l.split()[1].startswith("ii")]
+    lines.append(f"packages: {len(pkgs)}")
+    if orphans:
+        lines.append("orphans: " + ", ".join(orphans))
+    else:
+        lines.append("orphans: none")
+    rc, out, err = sh(["systemctl", "--user", "list-unit-files", "--type=service"])
+    units = []
+    if rc == 0:
+        units = [l.split()[0] for l in out.splitlines() if l.strip()]
+    enabled = 0
+    for u in units:
+        rc2, out2, _ = sh(["systemctl", "--user", "is-enabled", u])
+        if "enabled" in out2:
+            enabled += 1
+    lines.append(f"user services: {len(units)} enabled={enabled}")
+    # model health
+    p = subprocess.run(["/home/eap/.local/bin/draxor-model", "health"], capture_output=True, text=True)
+    if p.returncode == 0:
+        lines.extend(p.stdout.strip().splitlines())
+    # default agent and model
+    try:
+        agent = Path.home()/".config/omarchy/defaults/agent"
+        if agent.exists():
+            lines.append("default agent: " + agent.read_text().strip())
+    except Exception:
+        pass
+    cfg = Path.home()/".config/opencode/opencode.json"
+    if cfg.exists():
+        try:
+            data = json.loads(cfg.read_text())
+            lines.append("current model: " + str(data.get("model", "(none)")))
+        except Exception:
+            pass
+    print("\n".join(lines))
+
+def optimize():
+    print("=== audit report ===")
+    audit()
+    print("\n=== safe cleanup suggestions ===")
+    # orphans
+    orphans = []
+    if shutil.which("pacman"):
+        rc, out, _ = sh(["pacman", "-Qdt"])
+        if rc == 0 and out.strip():
+            orphans = [l.split()[0] for l in out.strip().splitlines() if l.strip()]
+    if orphans:
+        print("remove orphan packages: " + " ".join(orphans))
+        print("  command: pacman -Rns " + " ".join(orphans))
+    else:
+        print("orphan packages: none")
+    print("stop HexStrike when not needed: draxor mcp down (starts again with draxor mcp up)")
+    print("free space below 5 GiB: run a reboot or remove packages after confirming.")
+
+def _size(path):
+    rc, out, _ = sh(["du", "-sh", path], timeout=60)
+    if rc == 0 and out.strip():
+        return out.split()[0]
+    return "-"
+
+
+def space():
+    rc, out, _ = sh(["df", "-h", "/"])
+    if rc == 0 and out.strip():
+        print("disk: " + out.strip().splitlines()[-1])
+    home = Path.home()
+    targets = [
+        ("uv cache", home / ".cache/uv"),
+        ("npm cache", home / ".npm"),
+        ("playwright browsers", home / ".cache/ms-playwright"),
+        ("chromium cache", home / ".cache/chromium"),
+        ("ollama models", home / ".ollama"),
+        ("pacman cache", Path("/var/cache/pacman/pkg")),
+    ]
+    print("\nlargest caches:")
+    for label, path in targets:
+        if path.exists():
+            print(f"  {label:<22} {_size(str(path)):>7}  {path}")
+    print("\nsafe cleanup (run only when the tool is idle):")
+    print("  uv cache clean                     # re-downloads on demand (skip while MCP uvx servers run)")
+    print("  npm cache clean --force            # re-downloads on demand")
+    print("  sudo paccache -rk2                 # keep the 2 newest package versions")
+    print("  sudo journalctl --vacuum-size=100M  # trim the system journal")
+    print("  rm -rf ~/.cache/ms-playwright       # only if Playwright is not used")
+    print("never delete: ~/.ollama/models (local model), ~/arsenal, ~/.config, ~/.hermes")
+
+
+def workflows():
+    print("DRAXOR WORKFLOWS")
+    print("path: /home/eap/arsenal/workflows.md")
+    for name, desc in [
+        ("reconnaissance", "scope lock, surface, validate, map"),
+        ("engagement", "warroom mode, MCP up, scoped hunt, report"),
+        ("detection", "posture, sweep, exposure, integrity"),
+        ("forensics", "logs, ledger, artifacts"),
+        ("incident-response", "standby, stop offensive services"),
+        ("reporting", "brief, GUI, documentation"),
+    ]:
+        print(f"- {name}: {desc}")
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: draxor-ops audit|optimize|space|workflows")
+        sys.exit(1)
+    cmd = sys.argv[1]
+    if cmd == "audit":
+        audit()
+    elif cmd == "optimize":
+        optimize()
+    elif cmd == "space":
+        space()
+    elif cmd == "workflows":
+        workflows()
+    else:
+        print("unknown command")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# PRANTO://SEC — local detection validation harness.
+#
+# Runs a set of harmless, local-only ATT&CK discovery atomics against THIS
+# machine, then checks whether local telemetry (auditd) recorded them. It never
+# touches the network and never modifies accounts, services or logs. The output
+# is a detection-coverage report: which techniques your sensors see, and which
+# are blind spots.
+#
+#   sudo pranto-attack-validate          run the harness
+#   sudo pranto-attack-validate --json   machine-readable output
+set -uo pipefail
+
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo: sudo $0" >&2; exit 1; }
+OPERATOR="${SUDO_USER:-eap}"
+OPERATOR_HOME="$(getent passwd "$OPERATOR" | cut -d: -f6)"
+STATE="${OPERATOR_HOME}/.local/share/pranto-arsenal"
+OUT="${STATE}/validation-last.json"
+mkdir -p "$STATE"
+json=0; [ "${1:-}" = "--json" ] && json=1
+
+red=$'\033[38;5;203m'; dim=$'\033[38;5;245m'; bold=$'\033[1m'; rst=$'\033[0m'
+printf '%s\n' "${red}${bold}PRANTO://SEC — detection validation${rst}"
+printf '%s\n' "${dim}target: this machine (never the network) · operator: ${OPERATOR} · $(date -Is)${rst}"
+
+# ── ensure the discovery audit rules exist so the check is meaningful ───────
+RULES=/etc/audit/rules.d/60-pranto-attack.rules
+if [ ! -f "$RULES" ]; then
+  cat > "$RULES" <<'EOF'
+## PRANTO://SEC — ATT&CK discovery telemetry (detection validation)
+-w /usr/bin/whoami -p x -k discovery
+-w /usr/bin/id -p x -k discovery
+-w /usr/bin/uname -p x -k discovery
+-w /usr/bin/getent -p x -k discovery
+-w /usr/bin/ss -p x -k discovery
+-w /usr/bin/ip -p x -k discovery
+-w /usr/bin/ps -p x -k discovery
+EOF
+fi
+
+# Add the extended telemetry keys, dropping any duplicate lines first.
+# A literal duplicate makes augenrules fail with "Rule exists", which leaves
+# audit-rules.service failed, so the file must stay duplicate-free.
+changed=0
+ensure_rule() {
+  grep -qxF "$1" "$RULES" 2>/dev/null && return 0
+  printf '%s\n' "$1" >> "$RULES"; changed=1
+}
+ensure_rule '-w /usr/bin/crontab -p x -k cron'
+ensure_rule '-w /usr/bin/systemctl -p x -k service-discovery'
+ensure_rule '-w /usr/bin/sudo -p x -k priv-exec'
+if [ -s "$RULES" ] && [ "$(sort -u "$RULES" | grep -c .)" -ne "$(grep -c . "$RULES")" ]; then
+  tmp="$(mktemp)"; sort -u "$RULES" > "$tmp"; cat "$tmp" > "$RULES"; rm -f "$tmp"
+  changed=1
+fi
+if [ "$changed" -eq 1 ]; then
+  augenrules --load >/dev/null 2>&1 || { auditctl -D >/dev/null 2>&1; augenrules --load >/dev/null 2>&1; } || true
+  printf '%s\n' "  updated audit rules: ${RULES}"
+fi
+
+results=()
+run_atomic() {  # id | name | key | command
+  local id="$1" name="$2" key="$3" cmd="$4" before after hits
+  # ausearch on this host only reads the log when handed the file explicitly,
+  # and its -ts parser rejects this locale, so count events by delta instead.
+  before="$(ausearch -if /var/log/audit/audit.log -k "$key" 2>/dev/null | grep -c '^type=' || true)"
+  # execute as the desktop user, in a clean, harmless shell
+  runuser -u "$OPERATOR" -- bash -lc "$cmd" >/dev/null 2>&1 || true
+  sleep 1.2
+  after="$(ausearch -if /var/log/audit/audit.log -k "$key" 2>/dev/null | grep -c '^type=' || true)"
+  hits=$(( ${after:-0} - ${before:-0} ))
+  [ "$hits" -ge 0 ] || hits=0
+  if [ "${hits:-0}" -gt 0 ]; then
+    results+=("${id}|${name}|detected|${hits}")
+    printf '  %sDETECTED%s  %-11s %s %s(%s events)%s\n' "$red" "$rst" "$id" "$name" "$dim" "$hits" "$rst"
+  else
+    results+=("${id}|${name}|blind|0")
+    printf '  %sMISSED%s    %-11s %s\n' "$dim" "$rst" "$id" "$name"
+  fi
+}
+
+printf '\n%s\n' "${bold}atomic checks${rst}"
+run_atomic T1033 "System Owner/User Discovery" discovery "id; whoami"
+run_atomic T1082 "System Information Discovery" discovery "uname -a; cat /etc/os-release >/dev/null"
+run_atomic T1016 "Network Config Discovery" discovery "ip addr >/dev/null; ip route >/dev/null"
+run_atomic T1049 "System Network Connections" discovery "ss -tun >/dev/null"
+run_atomic T1087.001 "Local Account Discovery" discovery "getent passwd >/dev/null; getent group >/dev/null"
+run_atomic T1057 "Process Discovery" discovery "ps aux >/dev/null"
+run_atomic T1548.003 "Sudo Execution Telemetry" priv-exec "sudo -n -l >/dev/null 2>&1 || true"
+run_atomic T1053.003 "Cron Enumeration Telemetry" cron "crontab -l >/dev/null 2>&1 || true"
+run_atomic T1007 "System Service Discovery" service-discovery "systemctl list-units --type=service --no-pager >/dev/null"
+
+detected=0; blind=0
+for r in "${results[@]}"; do
+  case "${r##*|}" in 0) blind=$((blind+1)) ;; *) detected=$((detected+1)) ;; esac
+done
+total=${#results[@]}
+pct=$(( detected * 100 / total ))
+
+# ── static sensor posture ───────────────────────────────────────────────────
+posture() {  # label | test
+  if eval "$2" >/dev/null 2>&1; then printf '  %s●%s %s\n' "$red" "$rst" "$1"; else printf '  %so%s %s\n' "$dim" "$rst" "$1"; fi
+}
+printf '\n%s\n' "${bold}sensor posture${rst}"
+posture "auditd running" "systemctl is-active auditd"
+posture "audit rules service clean" "[ \"\$(systemctl is-failed audit-rules)\" != failed ]"
+posture "audit execve rule present" "auditctl -l 2>/dev/null | grep -q 'key=priv-exec'"
+posture "sudo execution audited" "auditctl -l 2>/dev/null | grep -q 'path=/usr/bin/sudo'"
+posture "identity file changes watched" "auditctl -l 2>/dev/null | grep -q 'identity'"
+posture "journald persistent storage" "grep -q '^Storage=persistent' /etc/systemd/journald.conf 2>/dev/null || [ -d /var/log/journal ]"
+posture "fail2ban running" "systemctl is-active fail2ban"
+posture "ufw active" "ufw status 2>/dev/null | grep -qi active"
+
+printf '\n%s%d/%d techniques visible → %d%% local detection coverage%s\n' "$bold" "$detected" "$total" "$pct" "$rst"
+if [ "$blind" -gt 0 ]; then
+  printf '%s%d blind spots: add audit rules for those binaries or the discovery key.%s\n' "$dim" "$blind" "$rst"
+fi
+
+{
+  printf '{\n  "generated": "%s",\n  "coverage": %d,\n  "detected": %d,\n  "total": %d,\n  "techniques": [\n' \
+    "$(date -Is)" "$pct" "$detected" "$total"
+  first=1
+  for r in "${results[@]}"; do
+    IFS='|' read -r id name status hits <<<"$r"
+    [ $first -eq 1 ] || printf ',\n'; first=0
+    printf '    {"id": "%s", "name": "%s", "status": "%s", "events": %s}' "$id" "$name" "$status" "$hits"
+  done
+  printf '\n  ]\n}\n'
+} > "$OUT"
+
+[ "$json" -eq 1 ] && cat "$OUT"
+printf '%s\n' "${dim}report: ${OUT}${rst}"

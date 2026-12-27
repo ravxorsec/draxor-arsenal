@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily PRANTO://SEC IOC sweep
+
+[Timer]
+OnCalendar=*-*-* 07:40:00
+OnBootSec=8min
+Persistent=true
+RandomizedDelaySec=900
+
+[Install]
+WantedBy=timers.target

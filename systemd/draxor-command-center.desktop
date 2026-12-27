@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DRAXOR Command Center
+Comment=DRAXOR // COMMAND CENTER — scoped arsenal console
+Exec=/home/eap/.local/bin/pranto-arsenal-gui
+Icon=/home/eap/.local/share/icons/pranto-arsenal/pranto-arsenal.png
+Terminal=false
+Categories=System;Security;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

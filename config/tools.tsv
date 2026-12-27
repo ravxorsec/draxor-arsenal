@@ -1,0 +1,84 @@
+# PRANTO://SEC — arsenal catalog
+# Tab-separated: category, name, binary, description, example ($T = target), ATT&CK ids
+Recon	nmap	nmap	Port and service discovery with NSE scripts	nmap -sV -sC -T4 $T	T1046,T1595
+Recon	masscan	masscan	Internet-scale port scanner, very fast	masscan $T -p1-65535 --rate 2000	T1046
+Recon	naabu	naabu	Fast port scanner with service detection	naabu -host $T -top-ports 1000	T1046
+Recon	subfinder	subfinder	Passive subdomain enumeration	subfinder -d $T -silent	T1595.002
+Recon	dnsx	dnsx	DNS resolution and record probing	echo $T | dnsx -a -resp	T1590.002
+Recon	dig	dig	DNS interrogation	dig +short ANY $T	T1590.002
+Recon	whois	whois	Registration and ownership records	whois $T	T1596.002
+Recon	snmpwalk	snmpwalk	SNMP enumeration	snmpwalk -v2c -c public $T	T1046
+Web	httpx	httpx	HTTP probe: status, tech, TLS	echo $T | httpx -tech-detect -status-code -title	T1595.002
+Web	katana	katana	Crawler that finds endpoints and parameters	katana -u https://$T -d 3	T1595.002
+Web	ffuf	ffuf	Content and parameter fuzzing	ffuf -u https://$T/FUZZ -w ~/arsenal/wordlists/common.txt	T1595.003
+Web	gobuster	gobuster	Directory, DNS and vhost brute force	gobuster dir -u https://$T -w ~/arsenal/wordlists/directories-medium.txt	T1595.003
+Web	nuclei	nuclei	Template-driven vulnerability scanner	nuclei -u https://$T -severity critical,high	T1595.002
+Web	nikto	nikto	Web server misconfiguration scanner	nikto -h https://$T	T1595.002
+Web	sqlmap	sqlmap	SQL injection detection and exploitation	sqlmap -u "https://$T/?id=1" --batch --dbs	T1190
+Exploit	msfconsole	msfconsole	Metasploit Framework console	msfconsole -q	T1190,T1210
+Exploit	msfvenom	msfvenom	Payload generation	msfvenom -p linux/x64/shell_reverse_tcp LHOST=127.0.0.1 LPORT=4444 -f elf	T1587.001
+Exploit	searchsploit	searchsploit	Local Exploit-DB search	searchsploit --id apache	T1588.005
+Credentials	hydra	hydra	Online credential testing	hydra -l admin -P ~/arsenal/wordlists/rockyou.txt $T ssh	T1110.001
+Credentials	medusa	medusa	Parallel online credential testing	medusa -h $T -u admin -P ~/arsenal/wordlists/rockyou.txt -M ssh	T1110.001
+Credentials	john	john	Offline password cracking	john --wordlist=~/arsenal/wordlists/rockyou.txt hashes.txt	T1110.002
+Credentials	hashcat	hashcat	GPU/CPU hash cracking	hashcat -m 0 -a 0 hashes.txt ~/arsenal/wordlists/rockyou.txt	T1110.002
+Wireless	airmon-ng	airmon-ng	Put a wireless card into monitor mode	sudo airmon-ng start wlan0	T1040
+Wireless	airodump-ng	airodump-ng	Capture 802.11 traffic and handshakes	sudo airodump-ng wlan0mon	T1040
+Wireless	aircrack-ng	aircrack-ng	Crack WPA/WEP keys from captures	aircrack-ng -w ~/arsenal/wordlists/rockyou.txt capture.cap	T1110.002
+Wireless	bettercap	bettercap	MITM, sniffing and Wi-Fi recon on your own network	sudo bettercap -iface wlan0	T1040,T1557
+Network	tcpdump	tcpdump	Packet capture	sudo tcpdump -i any -nn -w capture.pcap	T1040
+Network	tshark	tshark	Wireshark CLI analysis	tshark -r capture.pcap -Y http.request	T1040
+Network	proxychains4	proxychains4	Route tool traffic through a proxy chain	proxychains4 nmap -sT -Pn $T	T1090.003
+Network	tor	tor	Anonymising overlay network	sudo systemctl start tor	T1090.003
+Network	ettercap	ettercap	MITM suite for your own lab segment	sudo ettercap -T -q -i eth0	T1557.001
+Network	mitmproxy	mitmproxy	Interactive HTTPS interception proxy	mitmproxy --mode regular	T1557
+Network	arpspoof	arpspoof	ARP cache poisoning in an authorised lab	sudo arpspoof -i eth0 -t $T 192.168.1.1	T1557.001
+Network	wireshark	wireshark	Wireshark GUI packet analysis	wireshark	T1040
+Network	nc	nc	Netcat: raw TCP/UDP client and listener	nc -lvnp 4444	T1095
+Network	socat	socat	Bidirectional data relay and pivoting	socat TCP-LISTEN:8080,fork TCP:$T:80	T1090
+Reversing	radare2	radare2	Disassembly and binary analysis	radare2 -A ./binary	T1027
+Reversing	rabin2	rabin2	Binary metadata, imports, strings	rabin2 -I ./binary	T1027
+Reversing	binwalk	binwalk	Firmware and embedded file extraction	binwalk -e firmware.bin	T1027
+Reversing	gdb	gdb	GNU debugger	gdb -q ./binary	T1622
+Reversing	pwntools	python3	Exploit development library	python3 -c "from pwn import *; print(context.arch)"	T1203
+Forensics	fls	fls	List files from a disk image	fls -r image.dd	T1005
+Forensics	mmls	mmls	Partition layout of a disk image	mmls image.dd	T1005
+Forensics	icat	icat	Extract a file from an image by inode	icat image.dd 12345 > recovered.bin	T1005
+Forensics	strings	strings	Extract readable strings	strings -n 8 ./binary	T1005
+Forensics	foremost	foremost	Carve files from disk images and captures	foremost -i image.dd -o out/	T1005
+Recon	amass	amass	Attack-surface mapping and asset discovery	amass enum -passive -d $T	T1595.002
+Recon	gau	gau	Fetch known URLs from public archives	gau $T	T1593.003
+Recon	waybackurls	waybackurls	Historical URLs from the Wayback Machine	waybackurls $T	T1593.003
+Recon	tlsx	tlsx	TLS certificate and SAN harvesting	echo $T | tlsx -san -cn -silent	T1595.002
+Recon	asnmap	asnmap	ASN and netblock mapping	asnmap -d $T	T1590.005
+Recon	arp-scan	arp-scan	Layer-2 host discovery on the local segment	sudo arp-scan --localnet	T1018
+Recon	nbtscan	nbtscan	NetBIOS name enumeration	nbtscan $T/24	T1018
+Recon	hping3	hping3	Crafted packet probing and firewalking	hping3 -S -p 80 -c 3 $T	T1046
+Recon	ldapsearch	ldapsearch	LDAP/AD directory queries	ldapsearch -x -H ldap://$T -s base	T1087.002
+Recon	rpcdump.py	rpcdump.py	Enumerate RPC endpoints	rpcdump.py $T	T1087.002
+Recon	lookupsid.py	lookupsid.py	SID and account enumeration over SMB	lookupsid.py anonymous@$T	T1087.002
+Web	dalfox	dalfox	XSS scanner with DOM and parameter analysis	dalfox url https://$T	T1190
+Web	zaproxy	zaproxy	OWASP ZAP: full web app scanner and proxy	zaproxy -cmd -quickurl https://$T -quickout zap.html	T1595.002
+Web	wpscan	wpscan	WordPress enumeration and vulnerability scan	wpscan --url https://$T --enumerate vp	T1190
+Web	gospider	gospider	Fast concurrent web crawler	gospider -s https://$T -d 2	T1595.002
+Web	sslscan	sslscan	TLS protocol and cipher audit	sslscan $T:443	T1595.002
+Web	testssl	testssl	Deep TLS configuration test	testssl --quiet $T:443	T1595.002
+Credentials	GetNPUsers.py	GetNPUsers.py	AS-REP roasting check against AD	GetNPUsers.py $T/ -dc-ip $T -no-pass	T1558.004
+Credentials	GetUserSPNs.py	GetUserSPNs.py	Kerberoasting check against AD	GetUserSPNs.py $T/ -dc-ip $T	T1558.003
+Credentials	secretsdump.py	secretsdump.py	Dump SAM/LSA/NTDS from an authorised host	secretsdump.py $T/Administrator@$T	T1003.002
+Credentials	smbclient.py	smbclient.py	Interactive SMB client with share enumeration	smbclient.py $T/	T1021.002
+Credentials	psexec.py	psexec.py	Remote service execution over SMB	psexec.py $T/Administrator@$T	T1021.002
+Credentials	wmiexec.py	wmiexec.py	Remote execution through WMI	wmiexec.py $T/Administrator@$T	T1047
+Credentials	mssqlclient.py	mssqlclient.py	MSSQL client with xp_cmdshell support	mssqlclient.py sa@$T	T1190
+Credentials	ntlmrelayx.py	ntlmrelayx.py	NTLM relay listener for authorised lab tests	ntlmrelayx.py -tf targets.txt -smb2support	T1557.001
+Wireless	hcxdumptool	hcxdumptool	Capture WPA/PMKID handshakes	sudo hcxdumptool -i wlan0 -o capture.pcapng	T1040
+Wireless	hcxpcapngtool	hcxpcapngtool	Convert captures to hashcat 22000 format	hcxpcapngtool -o hash.hc22000 capture.pcapng	T1110.002
+Wireless	kismet	kismet	Wireless discovery and capture suite	sudo kismet	T1040
+Wireless	reaver	reaver	WPS assessment against your own AP	sudo reaver -i wlan0mon -b BSSID -vv	T1040
+Wireless	macchanger	macchanger	Change interface MAC address	sudo macchanger -r wlan0	T1036
+Audit	lynis	lynis	Host hardening audit with scored findings	sudo lynis audit system	T1082
+Audit	arch-audit	arch-audit	Installed-package CVE advisory check	arch-audit	T1082
+Audit	rkhunter	rkhunter	Rootkit and trojan scanner	sudo rkhunter --check --sk	T1014
+Audit	yara	yara	Pattern matching for malware and IOCs	yara -r rules.yar /tmp	T1005
+Intel	omarchy-security	omarchy-security	Local security watcher, alerts and threat feeds	omarchy-security status	T1082
+Intel	pranto-arsenal	pranto-arsenal	This console	pranto-arsenal list	T1082

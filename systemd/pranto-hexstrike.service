@@ -1,0 +1,11 @@
+[Unit]
+Description=PRANTO//APEX HexStrike MCP server (loopback only)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/arsenal/hexstrike
+ExecStart=%h/arsenal/hexstrike/.venv/bin/python hexstrike_server.py --port 8888
+Environment=HEXSTRIKE_HOST=127.0.0.1
+Restart=on-failure
+RestartSec=3

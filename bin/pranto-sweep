@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""PRANTO://SEC — local IOC & persistence sweep.
+
+Looks for the things that actually indicate a compromised workstation:
+unexpected autostart entries, cron/systemd persistence, shell-rc downloaders,
+reverse-shell fragments, world-writable PATH binaries, SUID files in $HOME,
+unexpected LAN listeners and YARA hits in /tmp, /dev/shm and ~/Downloads.
+
+Everything is local and read-only. Findings are advisory, not proof: read the
+matched file before deleting anything.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+CFG = os.path.join(HOME, ".config", "pranto-arsenal")
+STATE = os.path.join(HOME, ".local", "share", "pranto-arsenal")
+RULES = os.path.join(CFG, "rules", "pranto-suspicious.yar")
+REPORT = os.path.join(STATE, "sweep-last.json")
+RED = "\033[38;5;203m" if sys.stdout.isatty() else ""
+YEL = "\033[38;5;214m" if sys.stdout.isatty() else ""
+DIM = "\033[38;5;245m" if sys.stdout.isatty() else ""
+BOLD = "\033[1m" if sys.stdout.isatty() else ""
+RST = "\033[0m" if sys.stdout.isatty() else ""
+
+PATTERNS = [
+    (r"/dev/tcp/\d", "reverse shell via /dev/tcp"),
+    (r"\bnc\b[^\n]{0,40}\s-e\s", "netcat exec redirect"),
+    (r"\bbash\s+-i\b", "interactive shell fragment"),
+    (r"base64[^\n]{0,30}\|\s*(ba)?sh", "base64-decoded shell stage"),
+    (r"(curl|wget)[^\n|]{0,160}\|\s*(ba|z)?sh", "pipe-to-shell downloader"),
+    (r"LD_PRELOAD\s*=\s*(/tmp|/dev/shm)", "LD_PRELOAD from tmp"),
+    (r"stratum\+tcp", "mining pool protocol"),
+    (r"\bxmrig\b", "crypto miner"),
+    (r">>\s*[^\n]{0,80}\.ssh/authorized_keys", "SSH key injection"),
+    (r"\b(shred|rm)\b[^\n]{0,40}(/var/log|audit\.log)", "log destruction"),
+    (r"chmod\s+[0-7]*7[0-7]{2}\s+/tmp", "world-writable tmp payload"),
+]
+
+YARA_RULES = r"""
+rule pranto_reverse_shell {
+  meta:
+    severity = "high"
+    description = "reverse shell fragment"
+  strings:
+    $a = "/dev/tcp/"
+    $b = "bash -i >&"
+    $c = "nc -e /bin/"
+    $d = "socat exec:"
+    $e = "sh -i >&"
+  condition:
+    any of them
+}
+
+rule pranto_stager {
+  meta:
+    severity = "high"
+    description = "encoded or piped download stager"
+  strings:
+    $a = /base64[ \t]+-d[^\n]{0,40}\|[ \t]*(ba)?sh/
+    $b = /(curl|wget)[^\n|]{0,160}\|[ \t]*(ba)?sh/
+    $c = "IEX (New-Object"
+  condition:
+    any of them
+}
+
+rule pranto_miner {
+  meta:
+    severity = "high"
+    description = "cryptominer indicators"
+  strings:
+    $a = "stratum+tcp://"
+    $b = "stratum+ssl://"
+    $c = "xmrig"
+    $d = "--donate-level"
+  condition:
+    2 of them
+}
+
+rule pranto_preload_hijack {
+  meta:
+    severity = "high"
+    description = "LD_PRELOAD hijack"
+  strings:
+    $a = /LD_PRELOAD[ \t]*=[ \t]*\/(tmp|dev\/shm)\//
+  condition:
+    any of them
+}
+
+rule pranto_log_tamper {
+  meta:
+    severity = "medium"
+    description = "log destruction command"
+  strings:
+    $a = "/var/log/wtmp"
+    $b = "audit.log"
+    $c = "shred -"
+    $d = "history -c"
+  condition:
+    ($c or $d) and any of ($a, $b)
+}
+"""
+
+
+def add(findings, severity, title, detail):
+    findings.append({"severity": severity, "title": title, "detail": detail})
+
+
+def read_text(path, limit=200_000):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            return fh.read(limit)
+    except Exception:
+        return ""
+
+
+def interesting(text):
+    hits = []
+    for pat, label in PATTERNS:
+        m = re.search(pat, text)
+        if m:
+            hits.append((label, m.group(0)[:90].replace("\n", " ")))
+    return hits
+
+
+def sweep_autostart(findings):
+    paths = []
+    for base in (os.path.join(HOME, ".config", "autostart"), "/etc/xdg/autostart"):
+        if os.path.isdir(base):
+            paths += [os.path.join(base, f) for f in os.listdir(base) if f.endswith(".desktop")]
+    for path in paths:
+        text = read_text(path)
+        execs = re.findall(r"^Exec=(.+)$", text, re.M)
+        risky = []
+        for line in execs:
+            if re.search(r"(/tmp/|/dev/shm/|" + re.escape(HOME) + r")", line):
+                risky.append(line)
+        for label, frag in interesting(text):
+            risky.append(f"{label}: {frag}")
+        if risky:
+            add(findings, "high" if len(risky) > 1 else "medium",
+                "Autostart entry needs review", f"{path} :: {'; '.join(risky)[:220]}")
+    return len(paths)
+
+
+def sweep_systemd_user(findings):
+    base = os.path.join(HOME, ".config", "systemd", "user")
+    if not os.path.isdir(base):
+        return 0
+    units = [f for f in os.listdir(base) if f.endswith((".service", ".timer"))]
+    for name in units:
+        text = read_text(os.path.join(base, name))
+        hits = interesting(text)
+        if hits:
+            add(findings, "medium", "User unit contains suspicious command",
+                f"{name} :: {hits[0][0]}")
+    return len(units)
+
+
+def sweep_cron(findings):
+    items = []
+    rc, out = run(["crontab", "-l"])
+    if rc == 0 and out.strip():
+        items.append(("user crontab", out))
+    for pattern in ("/etc/cron.d/*", "/etc/cron.daily/*", "/etc/cron.hourly/*",
+                    "/etc/cron.weekly/*"):
+        for path in glob(pattern):
+            if os.path.isfile(path):
+                items.append((path, read_text(path)))
+    for label, text in items:
+        for pat_label, frag in interesting(text):
+            add(findings, "high", "Cron persistence indicator",
+                f"{label} :: {pat_label}")
+    return len(items)
+
+
+def sweep_rc(findings):
+    files = [".bashrc", ".bash_profile", ".profile", ".zshrc",
+             ".config/fish/config.fish", ".config/hypr/autostart.lua"]
+    scanned = 0
+    for rel in files:
+        path = os.path.join(HOME, rel)
+        if not os.path.isfile(path):
+            continue
+        scanned += 1
+        for label, frag in interesting(read_text(path)):
+            add(findings, "medium", "Shell/desktop startup contains suspicious line",
+                f"{rel} :: {label}")
+    return scanned
+
+
+def glob(pattern):
+    import glob as g
+    return g.glob(pattern)
+
+
+def run(cmd, timeout=20):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception:
+        return 127, ""
+
+
+def sweep_listeners(findings):
+    rc, out = run(["ss", "-H", "-lntu"])
+    unsafe_safe = {"53", "5353", "631"}
+    exposed = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        addr, _, port = parts[4].rpartition(":")
+        addr = addr.strip("[]")
+        if addr.startswith("127.") or addr == "::1":
+            continue
+        if port in unsafe_safe:
+            continue
+        exposed.append(parts[4])
+    if exposed:
+        add(findings, "medium", "Service listening beyond loopback",
+            ", ".join(sorted(set(exposed))))
+    return len(exposed)
+
+
+def sweep_suid(findings):
+    count = 0
+    for root, dirs, files in os.walk(HOME):
+        dirs[:] = [d for d in dirs if d not in (".cache", ".git", "node_modules", "nuclei-templates")]
+        for name in files:
+            path = os.path.join(root, name)
+            try:
+                st = os.stat(path, follow_symlinks=False)
+            except OSError:
+                continue
+            if st.st_mode & stat.S_ISUID:
+                count += 1
+                add(findings, "medium", "SUID binary inside home directory", path)
+    return count
+
+
+def sweep_preload(findings):
+    text = read_text("/etc/ld.so.preload").strip()
+    if text:
+        add(findings, "high", "Global ld.so.preload is not empty", text[:200])
+    return 1 if text else 0
+
+
+def sweep_writable(findings):
+    count = 0
+    for base in (os.path.join(HOME, ".local", "bin"), "/usr/local/bin"):
+        if not os.path.isdir(base):
+            continue
+        for name in os.listdir(base):
+            path = os.path.join(base, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mode & stat.S_IWOTH:
+                count += 1
+                add(findings, "high", "World-writable binary in PATH", path)
+    return count
+
+
+def sweep_ssh(findings):
+    keys = os.path.join(HOME, ".ssh", "authorized_keys")
+    if os.path.isfile(keys):
+        n = sum(1 for line in read_text(keys).splitlines() if line.strip() and not line.startswith("#"))
+        add(findings, "info", "authorized_keys present", f"{n} key(s) in {keys}")
+        return 1
+    return 0
+
+
+def sweep_tmp_exec(findings):
+    count = 0
+    for base in ("/tmp", "/dev/shm"):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(base, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mode & stat.S_IXUSR:
+                count += 1
+                if count <= 8:
+                    add(findings, "low", "Executable file in scratch space", path)
+    return count
+
+
+def sweep_yara(findings):
+    if not shutil.which("yara"):
+        add(findings, "info", "YARA not installed", "sudo pacman -S yara")
+        return 0
+    os.makedirs(os.path.dirname(RULES), exist_ok=True)
+    current = read_text(RULES)
+    if current != YARA_RULES:
+        with open(RULES, "w", encoding="utf-8") as fh:
+            fh.write(YARA_RULES)
+    targets = [p for p in ("/tmp", "/dev/shm", os.path.join(HOME, "Downloads")) if os.path.isdir(p)]
+    if not targets:
+        return 0
+    # Validate the ruleset before scanning: a syntax error must never look like
+    # a clean host. Scanning /dev/null costs nothing.
+    rc, out = run(["yara", "-w", RULES, "/dev/null"], timeout=30)
+    if rc != 0:
+        add(findings, "medium", "YARA rules failed to compile", out.strip()[:200])
+        return 0
+    # Walk regular readable files only: sockets and FIFOs in /tmp make the
+    # scanner abort, and skipping them is correct.
+    # Runtime caches routinely contain shell snippets (Node compile cache,
+    # Chromium dictionaries); scanning them only produces false positives.
+    skip_prefixes = ("/tmp/node-compile-cache", "/tmp/.org.chromium",
+                     "/tmp/systemd-private-", "/tmp/.X11-unix", "/tmp/.ICE-unix")
+    files = []
+    for target in targets:
+        _rc, listing = run(["find", target, "-type", "f", "-size", "-10M", "-print0"], timeout=60)
+        files += [f for f in listing.split("\0")
+                  if f and os.path.isfile(f) and not f.startswith(skip_prefixes)]
+    hits = 0
+    # yara's CLI takes exactly one scan target per invocation, so scan per file.
+    # Bound the work so a full Downloads folder cannot stall the sweep.
+    if len(files) > 3000:
+        add(findings, "info", "YARA scan truncated", f"scanned first 3000 of {len(files)} files")
+        files = files[:3000]
+    for path in files:
+        rc, out = run(["yara", "-w", "-f", RULES, path], timeout=20)
+        if rc != 0:
+            continue
+        for line in out.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and not line.startswith("error"):
+                hits += 1
+                add(findings, "high", f"YARA: {parts[0]}", parts[1])
+    return hits
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="local IOC and persistence sweep")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--quick", action="store_true", help="skip the YARA filesystem scan")
+    ap.add_argument("--notify", action="store_true")
+    args = ap.parse_args()
+
+    findings = []
+    surfaces = {
+        "autostart": sweep_autostart(findings),
+        "user_units": sweep_systemd_user(findings),
+        "cron_entries": sweep_cron(findings),
+        "rc_files": sweep_rc(findings),
+        "listeners": sweep_listeners(findings),
+        "home_suid": sweep_suid(findings),
+        "ld_preload": sweep_preload(findings),
+        "writable_bin": sweep_writable(findings),
+        "ssh_keys": sweep_ssh(findings),
+        "tmp_exec": sweep_tmp_exec(findings),
+        "yara_hits": 0 if args.quick else sweep_yara(findings),
+    }
+    order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    findings.sort(key=lambda f: order[f["severity"]])
+    counts = {s: sum(1 for f in findings if f["severity"] == s) for s in ("high", "medium", "low", "info")}
+    data = {
+        "generated": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "surfaces": surfaces,
+        "counts": counts,
+        "findings": findings,
+    }
+    os.makedirs(STATE, exist_ok=True)
+    with open(REPORT, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(f"{RED}{BOLD}PRANTO://SEC · IOC SWEEP{RST}")
+        print(f"{DIM}{data['generated']} · local-only · read-only{RST}")
+        print(f"{DIM}surfaces: autostart {surfaces['autostart']} · user units {surfaces['user_units']} · "
+              f"cron {surfaces['cron_entries']} · rc {surfaces['rc_files']} · "
+              f"suid {surfaces['home_suid']} · tmp exec {surfaces['tmp_exec']} · "
+              f"yara {surfaces['yara_hits']}{RST}\n")
+        if not findings:
+            print(f"  {BOLD}clean{RST} — no persistence or IOC indicators found")
+        else:
+            for f in findings:
+                color = RED if f["severity"] == "high" else YEL if f["severity"] == "medium" else DIM
+                print(f"  {color}{f['severity'].upper():<6}{RST} {f['title']}")
+                print(f"         {DIM}{f['detail']}{RST}")
+            print(f"\n  {counts['high']} high · {counts['medium']} medium · "
+                  f"{counts['low']} low · {counts['info']} info")
+        print(f"\n{DIM}report: {REPORT}{RST}")
+
+    if args.notify and counts["high"]:
+        try:
+            subprocess.run(["notify-send", "-u", "critical", "-a", "PRANTO://SEC",
+                            f"{counts['high']} high-severity IOC finding(s)",
+                            "open: pranto-arsenal sweep"], timeout=10)
+        except Exception:
+            pass
+    return 1 if counts["high"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

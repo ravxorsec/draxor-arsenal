@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily PRANTO://SEC CVE exposure check
+
+[Timer]
+OnCalendar=*-*-* 07:15:00
+OnBootSec=4min
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target

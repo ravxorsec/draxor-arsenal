@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# DRAXOR AUTOMATION — one switch for the always-on security loop.
+#
+#   draxor automation status   units, enablement, linger, last/next runs
+#   draxor automation enable   enable watcher + every timer + linger (idempotent)
+#   draxor automation run      intel refresh, integrity check, exposure report
+#   draxor automation boot     wait for network, then run (for boot wiring)
+set -uo pipefail
+
+BIN="$HOME/.local/bin"
+USER_NAME="${USER:-$(id -un)}"
+R=$'\e[31m'; G=$'\e[32m'; C=$'\e[36m'; D=$'\e[2m'; B=$'\e[1m'; X=$'\e[0m'
+
+UNITS=(
+  omarchy-security-watch.service
+  pranto-arsenal-intel.timer
+  pranto-arsenal-integrity.timer
+  pranto-arsenal-expose.timer
+  pranto-arsenal-sweep.timer
+  pranto-arsenal-posture.timer
+  pranto-arsenal-update.timer
+  omarchy-security-intel.timer
+  omarchy-security-integrity.timer
+  omarchy-security-summary.timer
+  omarchy-health-check.timer
+)
+
+linger_state() { loginctl show-user "$USER_NAME" -p Linger 2>/dev/null | cut -d= -f2; }
+
+cmd_status() {
+  printf '%sDRAXOR AUTOMATION%s — always-on security loop\n' "$B" "$X"
+  printf '  user           %s\n' "$USER_NAME"
+  printf '  linger         %s %s\n' "$(linger_state)" \
+    "$([[ $(linger_state) == yes ]] && echo '(starts at boot)' || echo '(starts at login)')"
+  local failed
+  failed=$(systemctl --user --failed --no-legend --no-pager 2>/dev/null | wc -l)
+  printf '  failed units   %s%s%s\n\n' "$([[ $failed -eq 0 ]] && echo "$G" || echo "$R")" "$failed" "$X"
+  printf '  %-42s %-10s %s\n' "UNIT" "ENABLED" "ACTIVE"
+  local u en ac color
+  for u in "${UNITS[@]}"; do
+    en=$(systemctl --user is-enabled "$u" 2>/dev/null || echo -)
+    ac=$(systemctl --user is-active "$u" 2>/dev/null || echo -)
+    if [[ $en == enabled && ( $ac == active || $ac == activating || $ac == inactive ) ]]; then
+      color=$G
+    else
+      color=$R
+    fi
+    printf '  %s%-42s %-10s %s%s\n' "$color" "$u" "$en" "$ac" "$X"
+  done
+  printf '\n  %stimers%s\n' "$C" "$X"
+  systemctl --user list-timers --all --no-pager 2>/dev/null \
+    | grep -E 'pranto-arsenal|omarchy-security|omarchy-health' \
+    | sed 's/^/  /' || true
+}
+
+cmd_enable() {
+  printf '%sDRAXOR AUTOMATION%s — enabling the loop\n' "$B" "$X"
+  systemctl --user daemon-reload
+  if systemctl --user enable --now omarchy-security-watch.service >/dev/null 2>&1; then
+    printf '  %s%-42s%s enabled + started\n' "$G" "omarchy-security-watch.service" "$X"
+  else
+    printf '  %s%-42s%s failed to enable\n' "$R" "omarchy-security-watch.service" "$X"
+  fi
+  local t ok=0 bad=0
+  for t in "${UNITS[@]}"; do
+    [[ $t == *.timer ]] || continue
+    if systemctl --user enable --now "$t" >/dev/null 2>&1; then
+      ok=$((ok + 1))
+    else
+      bad=$((bad + 1)); printf '  %s%-42s%s failed to enable\n' "$R" "$t" "$X"
+    fi
+  done
+  printf '  timers enabled: %s%d ok, %d failed%s\n' "$G" "$ok" "$bad" "$X"
+  if [[ $(linger_state) != yes ]]; then
+    if loginctl enable-linger "$USER_NAME" 2>/dev/null; then
+      printf '  %slinger enabled%s — user services now start at boot\n' "$G" "$X"
+    else
+      printf '  %slinger could not be enabled%s (needs polkit/admin once)\n' "$R" "$X"
+    fi
+  else
+    printf '  linger already enabled — user services start at boot\n'
+  fi
+  printf '\n'
+  cmd_status
+}
+
+cmd_run() {
+  printf '%sDRAXOR AUTOMATION%s — running the loop now\n' "$B" "$X"
+  "$BIN/draxor" intel refresh
+  printf '\n%sIntegrity%s\n' "$B" "$X"
+  if [[ -x $BIN/pranto-integrity ]]; then
+    "$BIN/pranto-integrity" check 2>&1 | tail -3
+  fi
+  printf '\n%sExposure%s\n' "$B" "$X"
+  if [[ -x $BIN/pranto-expose ]]; then
+    "$BIN/pranto-expose" 2>&1 | tail -6
+  fi
+  printf '\n%sDone.%s Ledger records every step.\n' "$G" "$X"
+}
+
+cmd_boot() {
+  # Network may lag the user manager; wait up to 60s for a small endpoint.
+  local i
+  for i in $(seq 1 12); do
+    if curl -fsS --max-time 4 -o /dev/null \
+        "https://api.first.org/data/v1/epss?limit=1" 2>/dev/null; then
+      break
+    fi
+    sleep 5
+  done
+  cmd_run
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  enable) cmd_enable ;;
+  run)    cmd_run ;;
+  boot)   cmd_boot ;;
+  help|-h|--help)
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)
+    printf 'unknown command: %s\n' "$1" >&2
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2 ;;
+esac

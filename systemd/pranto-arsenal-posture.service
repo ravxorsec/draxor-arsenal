@@ -1,0 +1,7 @@
+[Unit]
+Description=PRANTO://SEC hardening posture scorecard
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pranto-posture
+Nice=10

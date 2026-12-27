@@ -1,0 +1,8 @@
+[Unit]
+Description=PRANTO://SEC — update recon binaries, templates and ATT&CK index
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pranto-arsenal update
+Nice=15

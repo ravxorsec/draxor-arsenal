@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""PRANTO://SEC — local vulnerability exposure engine.
+
+Answers one question: which installed packages have open Arch Security Team
+advisories, and which of those are known to be exploited in the wild?
+
+Sources (all free, no API key):
+  * https://security.archlinux.org/all.json via `arch-audit --json`
+  * CISA Known Exploited Vulnerabilities catalogue
+  * FIRST EPSS v3 scores
+
+Read-only: nothing is upgraded and no remote host is touched.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".local", "share", "pranto-arsenal")
+INTEL = os.path.join(STATE, "intel")
+OUTDIR = os.path.join(STATE, "exposure")
+KEV_CACHE = os.path.join(INTEL, "kev.json")
+EPSS_CACHE = os.path.join(INTEL, "epss.json")
+REPORT = os.path.join(OUTDIR, "last.json")
+
+KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+EPSS_URL = "https://api.first.org/data/v1/epss?cve="
+UA = "pranto-arsenal/1.1 (+local-security-console)"
+TTL = 12 * 3600
+
+SEV_WEIGHT = {"Critical": 40, "High": 30, "Medium": 15, "Low": 5}
+RED = "\033[38;5;203m" if sys.stdout.isatty() else ""
+YEL = "\033[38;5;214m" if sys.stdout.isatty() else ""
+DIM = "\033[38;5;245m" if sys.stdout.isatty() else ""
+BOLD = "\033[1m" if sys.stdout.isatty() else ""
+RST = "\033[0m" if sys.stdout.isatty() else ""
+
+
+def fetch(url: str, timeout: int = 60) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def read_json(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json(path: str, data) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def fresh(path: str) -> bool:
+    try:
+        return time.time() - os.path.getmtime(path) < TTL
+    except OSError:
+        return False
+
+
+# ── sources ──────────────────────────────────────────────────────────────────
+def load_kev(offline: bool = False) -> dict:
+    if fresh(KEV_CACHE):
+        return read_json(KEV_CACHE, {"cves": {}})
+    if offline:
+        return read_json(KEV_CACHE, {"cves": {}})
+    try:
+        raw = json.loads(fetch(KEV_URL, 90))
+        cves = {}
+        for v in raw.get("vulnerabilities", []):
+            cid = v.get("cveID")
+            if not cid:
+                continue
+            cves[cid] = {
+                "name": v.get("vulnerabilityName", ""),
+                "vendor": v.get("vendorProject", ""),
+                "product": v.get("product", ""),
+                "added": v.get("dateAdded", ""),
+                "due": v.get("dueDate", ""),
+                "ransomware": v.get("knownRansomwareCampaignUse", "Unknown"),
+            }
+        data = {"generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "released": raw.get("dateReleased"), "cves": cves}
+        write_json(KEV_CACHE, data)
+        return data
+    except Exception:
+        return read_json(KEV_CACHE, {"cves": {}})
+
+
+def load_epss(cves: list[str], offline: bool = False) -> dict:
+    cache = read_json(EPSS_CACHE, {})
+    now = time.time()
+    need = [c for c in cves if c not in cache or now - cache[c].get("ts", 0) > TTL]
+    if need and not offline:
+        for i in range(0, len(need), 50):
+            chunk = need[i:i + 50]
+            try:
+                raw = json.loads(fetch(EPSS_URL + ",".join(chunk), 45))
+            except Exception:
+                continue
+            got = set()
+            for row in raw.get("data", []):
+                cid = row.get("cve")
+                if not cid:
+                    continue
+                cache[cid] = {"epss": float(row.get("epss", 0) or 0),
+                              "percentile": float(row.get("percentile", 0) or 0),
+                              "ts": now}
+                got.add(cid)
+            for cid in chunk:
+                if cid not in got:
+                    cache[cid] = {"epss": 0.0, "percentile": 0.0, "ts": now, "missing": True}
+        write_json(EPSS_CACHE, cache)
+    return cache
+
+
+def arch_audit() -> list[dict]:
+    if not shutil.which("arch-audit"):
+        sys.exit("arch-audit is not installed: sudo pacman -S arch-audit")
+    proc = subprocess.run(["arch-audit", "--json"], capture_output=True, text=True, timeout=120)
+    if proc.returncode not in (0, 1):
+        sys.exit(f"arch-audit failed: {proc.stderr.strip() or proc.returncode}")
+    try:
+        return json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        sys.exit(f"arch-audit returned unparseable JSON: {exc}")
+
+
+def installed_version(pkg: str) -> str:
+    try:
+        out = subprocess.run(["pacman", "-Q", pkg], capture_output=True, text=True, timeout=10)
+        parts = out.stdout.strip().split()
+        return parts[1] if len(parts) > 1 else "?"
+    except Exception:
+        return "?"
+
+
+def risk_score(severity: str, kev: bool, epss: float) -> int:
+    score = SEV_WEIGHT.get(severity, 8)
+    if kev:
+        score += 55
+    score += int(epss * 100 * 0.35)
+    return min(score, 100)
+
+
+# ── report ───────────────────────────────────────────────────────────────────
+def build(offline: bool = False) -> dict:
+    advisories = arch_audit()
+    all_cves = sorted({c for a in advisories for c in (a.get("issues") or []) if c.startswith("CVE-")})
+    kev = load_kev(offline)
+    epss = load_epss(all_cves, offline)
+    kev_cves = kev.get("cves", {})
+
+    items = []
+    for adv in advisories:
+        cves = [c for c in (adv.get("issues") or []) if c.startswith("CVE-")]
+        epss_max = max((epss.get(c, {}).get("epss", 0.0) for c in cves), default=0.0)
+        kev_hits = [c for c in cves if c in kev_cves]
+        sev = adv.get("severity") or "Unknown"
+        item = {
+            "advisory": adv.get("name"),
+            "packages": adv.get("packages") or [],
+            "installed": {p: installed_version(p) for p in (adv.get("packages") or [])},
+            "severity": sev,
+            "type": adv.get("type") or "unknown",
+            "status": adv.get("status"),
+            "fixed": adv.get("fixed"),
+            "cves": cves,
+            "kev": kev_hits,
+            "epss": round(epss_max, 4),
+            "risk": risk_score(sev, bool(kev_hits), epss_max),
+        }
+        items.append(item)
+    items.sort(key=lambda x: (-x["risk"], x["advisory"] or ""))
+
+    high = [i for i in items if i["severity"] in ("Critical", "High")]
+    kev_items = [i for i in items if i["kev"]]
+    return {
+        "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "kev_catalogue": {"released": kev.get("released"), "entries": len(kev_cves),
+                          "updated": kev.get("generated")},
+        "total": len(items),
+        "critical_high": len(high),
+        "kev_hits": len(kev_items),
+        "max_epss": max((i["epss"] for i in items), default=0.0),
+        "items": items,
+    }
+
+
+def print_report(data: dict, limit: int | None = None) -> None:
+    print(f"{RED}{BOLD}PRANTO://SEC · LOCAL VULNERABILITY EXPOSURE{RST}")
+    print(f"{DIM}installed packages with open Arch advisories · generated {data['generated']}{RST}")
+    kev = data["kev_catalogue"]
+    print(f"{DIM}KEV catalogue {kev.get('released') or '?'} · {kev.get('entries', 0)} exploited CVEs{RST}\n")
+    print(f"  advisories: {BOLD}{data['total']}{RST}   "
+          f"critical+high: {YEL if data['critical_high'] else ''}{data['critical_high']}{RST}   "
+          f"known exploited: {RED if data['kev_hits'] else ''}{data['kev_hits']}{RST}   "
+          f"max EPSS: {data['max_epss']:.2f}")
+    if not data["items"]:
+        print(f"\n  {DIM}no open advisories for installed packages{RST}")
+        return
+    print(f"\n{BOLD}{'RISK':>4}  {'SEV':<8} {'PACKAGE':<22} {'INSTALLED':<16} {'KEV':<4} {'EPSS':>5}  ADVISORY   ISSUE{RST}")
+    shown = data["items"] if limit is None else data["items"][:limit]
+    for item in shown:
+        color = RED if (item["kev"] or item["severity"] in ("Critical", "High")) else (
+            YEL if item["severity"] == "Medium" else DIM)
+        pkg = ",".join(item["packages"])[:21]
+        ver = ",".join(list(item["installed"].values())[:1])[:15]
+        kev = "YES" if item["kev"] else "-"
+        print(f"{color}{item['risk']:>4}{RST}  {item['severity']:<8} {pkg:<22} {ver:<16} "
+              f"{kev:<4} {item['epss']:>5.2f}  {item['advisory']:<10} {item['type'][:38]}")
+    if limit is not None and len(data["items"]) > limit:
+        print(f"{DIM}  … {len(data['items']) - limit} more (use --all){RST}")
+    if data["kev_hits"]:
+        print(f"\n{RED}known-exploited detail:{RST}")
+        for item in data["items"]:
+            for cve in item["kev"]:
+                meta = item.get("kev_meta", {})
+                print(f"  {cve}  {'/'.join(item['packages'])}  {item['type']}")
+    print(f"\n{DIM}remediation: sudo pacman -Syu  ·  report: {REPORT}{RST}")
+
+
+def cve_lookup(cve: str, offline: bool = False) -> int:
+    cve = cve.upper()
+    kev = load_kev(offline).get("cves", {})
+    epss = load_epss([cve], offline).get(cve, {})
+    advisories = [a for a in arch_audit() if cve in (a.get("issues") or [])]
+    print(f"{RED}{BOLD}{cve}{RST}")
+    print(f"  EPSS: {epss.get('epss', 0):.4f} · percentile {epss.get('percentile', 0):.2f}")
+    if cve in kev:
+        k = kev[cve]
+        print(f"  {RED}CISA KEV: yes{RST} · added {k.get('added')} · due {k.get('due')} · "
+              f"ransomware {k.get('ransomware')}")
+        print(f"  {k.get('vendor')} {k.get('product')} — {k.get('name')}")
+    else:
+        print(f"  {DIM}CISA KEV: not listed{RST}")
+    if advisories:
+        for a in advisories:
+            print(f"  {YEL}local{RST} {a.get('name')} · {','.join(a.get('packages') or [])} · "
+                  f"{a.get('severity')} · fixed {a.get('fixed') or 'n/a'}")
+    else:
+        print(f"  {DIM}no matching installed-package advisory{RST}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="local CVE exposure for installed Arch packages")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--all", action="store_true", help="show every advisory")
+    ap.add_argument("--offline", action="store_true", help="use cached feeds only")
+    ap.add_argument("--cve", metavar="CVE-YYYY-NNNN", help="look up one CVE")
+    ap.add_argument("--notify", action="store_true", help="desktop notification on KEV hits")
+    args = ap.parse_args()
+
+    if args.cve:
+        return cve_lookup(args.cve, args.offline)
+
+    data = build(args.offline)
+    write_json(REPORT, data)
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print_report(data, None if args.all else 12)
+    if args.notify and data["kev_hits"]:
+        try:
+            subprocess.run(["notify-send", "-u", "critical", "-a", "PRANTO://SEC",
+                            f"{data['kev_hits']} exploited CVE(s) affect installed packages",
+                            "open: pranto-arsenal expose"], timeout=10)
+        except Exception:
+            pass
+    return 2 if data["kev_hits"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

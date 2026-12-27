@@ -1,0 +1,7 @@
+[Unit]
+Description=PRANTO://SEC local IOC and persistence sweep
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pranto-sweep --notify
+Nice=10

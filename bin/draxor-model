@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+import json, subprocess, sys, os
+from pathlib import Path
+
+CONFIG = Path.home() / ".config/opencode/opencode.json"
+LOCAL_MODEL = "ollama/qwen2.5-coder:3b"
+ONLINE_PREFERENCE = [
+    "opencode/subq-savant-1.4-free",
+    "opencode/big-pickle",
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/iceman-free",
+    "opencode/hy4-flash-free",
+    "opencode/flint-40b-free",
+]
+OLLAMA_HOST = "127.0.0.1"
+OLLAMA_PORT = "11434"
+LOCAL_WARNING = "Online models can send your prompts to a third-party service; do not use them with private project data."
+
+
+def run(cmd, timeout=10, check=False):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if check and p.returncode != 0:
+            raise RuntimeError(p.stderr or p.stdout)
+        return p
+    except Exception as e:
+        return None
+
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(cfg):
+    tmp = str(CONFIG) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, CONFIG)
+
+
+def local_service_ok():
+    p = run(["curl", "-fsS", "-m", "2", f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/tags"])
+    return p is not None and p.returncode == 0 and "models" in (p.stdout or "")
+
+
+def local_model_available():
+    if not local_service_ok():
+        return False
+    p = run(["curl", "-fsS", "-m", "3", f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/tags"])
+    if p is None or p.returncode != 0:
+        return False
+    try:
+        data = json.loads(p.stdout)
+        names = {m.get("name") for m in data.get("models", [])}
+        return LOCAL_MODEL.split("/", 1)[1] in names
+    except Exception:
+        return False
+
+
+def online_models():
+    p = run(["opencode", "models"])
+    if p is None or p.returncode != 0:
+        return []
+    return [line.strip() for line in (p.stdout or "").splitlines() if line.strip()]
+
+
+def best_online(available=None):
+    available = online_models() if available is None else available
+    for model in ONLINE_PREFERENCE:
+        if model in available:
+            return model
+    for model in available:
+        if model.startswith("opencode/") and model.endswith("-free"):
+            return model
+    return None
+
+
+def online_model_available(model):
+    if not model:
+        return False
+    return model in online_models()
+
+
+def current_model():
+    cfg = load_config()
+    return cfg.get("model", "")
+
+
+def set_model(model):
+    cfg = load_config()
+    cfg["model"] = model
+    save_config(cfg)
+
+
+def usage():
+    print("usage: draxor-model status | local | online | auto | health | use <model>")
+    print("  local    select the best local model (ollama/qwen2.5-coder:3b)")
+    best = best_online() or "(none listed)"
+    print(f"  online   select the strongest available free online model (currently {best})")
+    print("  auto     pick online when available, otherwise local")
+    print("  health   check local Ollama service and online model availability")
+    print("  use <id> manual override (full model id, e.g. opencode/deepseek-v4.1-flash-free or ollama/qwen2.5-coder:3b)")
+
+
+def status():
+    cur = current_model() or "(none)"
+    local_ok = local_model_available()
+    available = online_models()
+    best = best_online(available)
+    print(f"current model : {cur}")
+    print(f"local model   : {'available' if local_ok else 'unavailable'} ({LOCAL_MODEL})")
+    print(f"online model  : {'available' if best else 'unavailable'} ({best or 'none listed'})")
+    online_count = len([m for m in available if m.startswith("opencode/")])
+    if online_count > 1:
+        print(f"online models : {online_count} listed")
+
+
+def local():
+    if not local_model_available():
+        print("local model unavailable (start Ollama or pull the model)", file=sys.stderr)
+        sys.exit(1)
+    set_model(LOCAL_MODEL)
+    print(f"selected local model: {LOCAL_MODEL}")
+
+
+def online():
+    model = best_online()
+    if not model:
+        print("online model unavailable (no free model listed)", file=sys.stderr)
+        sys.exit(1)
+    print(LOCAL_WARNING, file=sys.stderr)
+    set_model(model)
+    print(f"selected online model: {model}")
+
+
+def auto():
+    model = best_online()
+    if model:
+        print(LOCAL_WARNING, file=sys.stderr)
+        set_model(model)
+        print(f"auto selected online model: {model}")
+    elif local_model_available():
+        set_model(LOCAL_MODEL)
+        print(f"auto selected local model: {LOCAL_MODEL}")
+    else:
+        print("no model available (start Ollama or check online list)", file=sys.stderr)
+        sys.exit(1)
+
+
+def health():
+    best = best_online()
+    print(f"ollama service : {'up' if local_service_ok() else 'down'}")
+    print(f"local model    : {'available' if local_model_available() else 'missing'}")
+    print(f"online model   : {'available' if best else 'missing'} ({best or 'none listed'})")
+    print(f"current model  : {current_model() or '(none)'}")
+
+
+def use(arg):
+    if arg in ("local", LOCAL_MODEL):
+        local()
+        return
+    if arg == "online":
+        online()
+        return
+    if online_model_available(arg):
+        if not arg.startswith("ollama/"):
+            print(LOCAL_WARNING, file=sys.stderr)
+        set_model(arg)
+        print(f"selected model: {arg}")
+        return
+    if arg == LOCAL_MODEL or arg in ("ollama/qwen2.5-coder:3b", "qwen2.5-coder:3b"):
+        local()
+        return
+    print(f"unknown model: {arg}", file=sys.stderr)
+    usage()
+    sys.exit(1)
+
+
+def main():
+    if len(sys.argv) < 2:
+        usage()
+        sys.exit(1)
+    cmd = sys.argv[1]
+    if cmd == "status":
+        status()
+    elif cmd == "local":
+        local()
+    elif cmd == "online":
+        online()
+    elif cmd == "auto":
+        auto()
+    elif cmd == "health":
+        health()
+    elif cmd == "use":
+        if len(sys.argv) < 3:
+            usage()
+            sys.exit(1)
+        use(sys.argv[2])
+    else:
+        usage()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

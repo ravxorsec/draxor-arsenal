@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DRAXOR Command Center
+GenericName=Security Operations Console
+Comment=WARROOM / AEGIS modes, MCP agent fleet, ATT&CK, CVE exposure and integrity control
+Exec=/home/eap/.local/bin/pranto-arsenal-gui
+Icon=security-high
+Terminal=false
+Categories=System;Security;
+Keywords=security;pentest;attack;mitre;warroom;aegis;draxor;red team;
+StartupNotify=true

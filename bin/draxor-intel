@@ -1,0 +1,554 @@
+#!/usr/bin/env bash
+# DRAXOR INTEL — unified free threat intelligence.
+#
+# Keyless feeds/lookups: Shodan InternetDB, GreyNoise Community, AlienVault OTX,
+# Feodo Tracker, FireHOL level1, Spamhaus DROP, CINS, Tor exits, CISA KEV, EPSS.
+# Optional free keys: VirusTotal, AbuseIPDB, abuse.ch (URLhaus/ThreatFox),
+# URLScan.io, Hybrid Analysis, Shodan, GreyNoise.
+#
+#   draxor intel                 status
+#   draxor intel refresh         update every feed into ~/.local/share/pranto-arsenal/intel
+#   draxor intel check <ioc>     IP / domain / URL / hash / CVE across all sources
+#   draxor intel check <ioc> --json
+#   draxor intel feeds           cached feed inventory
+#   draxor intel keys            which API keys are configured
+#   draxor intel test            live reachability of each provider
+#   draxor intel setup           write commented key placeholders to api.env
+set -uo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pranto-arsenal"
+ENV_FILE="$CONFIG_DIR/api.env"
+STATE="${HOME}/.local/share/pranto-arsenal/intel"
+ARSENAL="${HOME}/arsenal/intel"
+LEDGER="${HOME}/.local/bin/draxor-ledger"
+mkdir -p "$STATE" "$ARSENAL" 2>/dev/null || true
+
+R=$'\e[31m'; Y=$'\e[33m'; G=$'\e[32m'; C=$'\e[36m'; D=$'\e[2m'; B=$'\e[1m'; X=$'\e[0m'
+have() { command -v "$1" >/dev/null 2>&1; }
+
+load_env() {
+  [[ -r $ENV_FILE ]] || return 0
+  local line k v
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ $line == \#* || -z $line ]] && continue
+    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+    v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
+    [[ -z $v || $v == '<set>' || $v == changeme ]] && continue
+    export "$k=$v"
+  done <"$ENV_FILE"
+}
+load_env
+
+# ── key status ───────────────────────────────────────────────────────────────
+key_row() {
+  local var=$1 label=$2 url=$3
+  if [[ -n ${!var:-} ]]; then
+    printf '  %s%-22s%s set        %s\n' "$G" "$label" "$X" "$url"
+  else
+    printf '  %s%-22s%s missing    %s\n' "$D" "$label" "$X" "$url"
+  fi
+}
+
+cmd_keys() {
+  printf '%sDRAXOR INTEL%s — API keys (%s)\n' "$B" "$X" "$ENV_FILE"
+  printf '%sKeyless, always on:%s Shodan InternetDB · GreyNoise Community · AlienVault OTX · Feodo · FireHOL · Spamhaus DROP · CINS · Tor exits · CISA KEV · FIRST EPSS\n\n' "$C" "$X"
+  key_row VIRUSTOTAL_API_KEY "VirusTotal" "https://www.virustotal.com/gui/join-us"
+  key_row ABUSEIPDB_API_KEY "AbuseIPDB" "https://www.abuseipdb.com/register"
+  key_row ABUSECH_AUTH_KEY "abuse.ch (URLhaus/ThreatFox)" "https://auth.abuse.ch/"
+  key_row OTX_API_KEY "AlienVault OTX" "https://otx.alienvault.com/api"
+  key_row GREYNOISE_API_KEY "GreyNoise" "https://viz.greynoise.io/signup"
+  key_row SHODAN_API_KEY "Shodan" "https://account.shodan.io/register"
+  key_row URLSCAN_API_KEY "URLScan.io" "https://urlscan.io/user/signup"
+  key_row HYBRID_ANALYSIS_API_KEY "Hybrid Analysis" "https://www.hybrid-analysis.com/signup"
+  printf '\n%sAdd a key on its own line in api.env, then re-run:%s draxor intel test\n' "$D" "$X"
+}
+
+cmd_setup() {
+  mkdir -p "$CONFIG_DIR"
+  touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  local block
+  block=$(cat <<'EOF'
+
+# ── DRAXOR INTEL — free-tier keys (all optional) ─────────────────────────────
+# Keyless lookups work without these. Add only the ones you create.
+# VirusTotal  https://www.virustotal.com/gui/join-us
+# VIRUSTOTAL_API_KEY=
+# AbuseIPDB   https://www.abuseipdb.com/register
+# ABUSEIPDB_API_KEY=
+# abuse.ch Auth-Key (covers URLhaus, ThreatFox, MalwareBazaar) https://auth.abuse.ch/
+# ABUSECH_AUTH_KEY=
+# AlienVault OTX  https://otx.alienvault.com/api
+# OTX_API_KEY=
+# GreyNoise   https://viz.greynoise.io/signup
+# GREYNOISE_API_KEY=
+# Shodan      https://account.shodan.io/register
+# SHODAN_API_KEY=
+# URLScan.io  https://urlscan.io/user/signup
+# URLSCAN_API_KEY=
+# Hybrid Analysis https://www.hybrid-analysis.com/signup
+# HYBRID_ANALYSIS_API_KEY=
+EOF
+)
+  if ! grep -q 'DRAXOR INTEL — free-tier keys' "$ENV_FILE" 2>/dev/null; then
+    printf '%s' "$block" >>"$ENV_FILE"
+  fi
+  chmod 600 "$ENV_FILE"
+  printf '%sKey placeholders ready%s in %s (mode 600).\n' "$G" "$X" "$ENV_FILE"
+  cmd_keys
+}
+
+# ── refresh ──────────────────────────────────────────────────────────────────
+feed_count() {
+  local f=$1
+  case $f in
+    *.json) jq -r 'if type=="array" then length elif has("cves") then (.cves|length) elif has("vulnerabilities") then (.vulnerabilities|length) elif has("data") then (.data|length) elif has("urls") then (.urls|length) elif type=="object" then length else 0 end' "$f" 2>/dev/null || echo 0 ;;
+    *) grep -cvE '^\s*(#|;|$)' "$f" 2>/dev/null || echo 0 ;;
+  esac
+}
+
+fetch_feed() {
+  local label=$1 url=$2 out=$3
+  local tmp="${out}.tmp.$$"
+  if curl -fsSL --retry 2 --max-time 120 -o "$tmp" "$url" 2>/dev/null && [[ -s $tmp ]]; then
+    mv "$tmp" "$out"
+    printf '  %s%-18s%s %8s entries\n' "$G" "$label" "$X" "$(feed_count "$out")"
+    return 0
+  fi
+  rm -f "$tmp"
+  printf '  %s%-18s%s unreachable, kept old cache\n' "$D" "$label" "$X"
+  return 1
+}
+
+cmd_refresh() {
+  printf '%sDRAXOR INTEL%s — refreshing free feeds\n' "$B" "$X"
+  local fail=0
+  fetch_feed "Feodo Tracker" "https://feodotracker.abuse.ch/downloads/ipblocklist.txt" "$STATE/feodo.txt" || fail=$((fail+1))
+  fetch_feed "Spamhaus DROP" "https://www.spamhaus.org/drop/drop.txt" "$STATE/spamhaus-drop.txt" || fail=$((fail+1))
+  fetch_feed "CINS badguys" "http://cinsscore.com/list/ci-badguys.txt" "$STATE/cins.txt" || fail=$((fail+1))
+  fetch_feed "Tor exits" "https://check.torproject.org/torbulkexitlist" "$STATE/tor-exits.txt" || fail=$((fail+1))
+  fetch_feed "FireHOL level1" "https://iplists.firehol.org/files/firehol_level1.netset" "$STATE/firehol_level1.txt" || fail=$((fail+1))
+  fetch_feed "CISA KEV" "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json" "$STATE/kev-raw.json" || fail=$((fail+1))
+  fetch_feed "FIRST EPSS" "https://api.first.org/data/v1/epss?limit=20000" "$STATE/epss-raw.json" || fail=$((fail+1))
+
+  # Normalise to the cache shapes pranto-expose and the audit already expect.
+  if [[ -s $STATE/kev-raw.json ]] && jq -e '.vulnerabilities' "$STATE/kev-raw.json" >/dev/null 2>&1; then
+    if jq '{generated:(now|todate), released:.dateReleased, cves:(.vulnerabilities | map(select(.cveID) | {key:.cveID, value:{name:(.vulnerabilityName//""), vendor:(.vendorProject//""), product:(.product//""), added:(.dateAdded//""), due:(.dueDate//""), ransomware:(.knownRansomwareCampaignUse//"Unknown")}}) | from_entries)}' \
+        "$STATE/kev-raw.json" >"$STATE/kev.json.tmp" 2>/dev/null; then
+      mv "$STATE/kev.json.tmp" "$STATE/kev.json"; rm -f "$STATE/kev-raw.json"
+      printf '  %s%-18s%s %8s entries (normalised)\n' "$G" "KEV cache" "$X" "$(jq '.cves|length' "$STATE/kev.json")"
+    else
+      rm -f "$STATE/kev.json.tmp"
+    fi
+  fi
+  if [[ -s $STATE/epss-raw.json ]] && jq -e '.data' "$STATE/epss-raw.json" >/dev/null 2>&1; then
+    if jq '.data | map(select(.cve) | {key:.cve, value:{epss:(.epss|tonumber? // 0), percentile:(.percentile|tonumber? // 0), ts:(now|floor)}}) | from_entries' \
+        "$STATE/epss-raw.json" >"$STATE/epss.json.tmp" 2>/dev/null; then
+      mv "$STATE/epss.json.tmp" "$STATE/epss.json"; rm -f "$STATE/epss-raw.json"
+      printf '  %s%-18s%s %8s entries (normalised)\n' "$G" "EPSS cache" "$X" "$(jq 'length' "$STATE/epss.json")"
+    else
+      rm -f "$STATE/epss.json.tmp"
+    fi
+  fi
+
+  if [[ -n ${ABUSECH_AUTH_KEY:-} ]]; then
+    local tmp="$STATE/urlhaus-recent.json.tmp.$$"
+    if curl -fsSL --max-time 90 -H "Auth-Key: $ABUSECH_AUTH_KEY" -o "$tmp" \
+        "https://urlhaus-api.abuse.ch/v1/urls/recent/" 2>/dev/null && [[ -s $tmp ]]; then
+      mv "$tmp" "$STATE/urlhaus-recent.json"
+      printf '  %s%-18s%s %8s entries\n' "$G" "URLhaus" "$X" "$(feed_count "$STATE/urlhaus-recent.json")"
+    else
+      rm -f "$tmp"; printf '  %s%-18s%s failed (key set)\n' "$D" "URLhaus" "$X"
+    fi
+    tmp="$STATE/threatfox-recent.json.tmp.$$"
+    if curl -fsSL --max-time 90 -H "Auth-Key: $ABUSECH_AUTH_KEY" \
+        -H "Content-Type: application/json" -d '{"query":"get_iocs","days":1}' -o "$tmp" \
+        "https://threatfox-api.abuse.ch/api/v1/" 2>/dev/null && [[ -s $tmp ]]; then
+      mv "$tmp" "$STATE/threatfox-recent.json"
+      printf '  %s%-18s%s %8s entries\n' "$G" "ThreatFox" "$X" "$(feed_count "$STATE/threatfox-recent.json")"
+    else
+      rm -f "$tmp"; printf '  %s%-18s%s failed (key set)\n' "$D" "ThreatFox" "$X"
+    fi
+  else
+    printf '  %s%-18s%s skipped — set ABUSECH_AUTH_KEY for URLhaus + ThreatFox\n' "$D" "abuse.ch" "$X"
+  fi
+
+  # Keep the host watcher's own cache (FireHOL/Spamhaus CIDR union) in step.
+  if have omarchy-security-watch; then
+    timeout 180 omarchy-security-watch --refresh-intel >/dev/null 2>&1 \
+      && printf '  %s%-18s%s watcher cache updated\n' "$G" "omarchy-security" "$X" \
+      || printf '  %s%-18s%s refresh skipped/failed\n' "$D" "omarchy-security" "$X"
+  fi
+
+  date -Is >"$STATE/last-refresh"
+  jq -n --arg at "$(cat "$STATE/last-refresh")" --argjson failed "$fail" \
+    '{at:$at, failed:$failed, feeds:{feodo:"feodo.txt",spamhaus:"spamhaus-drop.txt",cins:"cins.txt",tor:"tor-exits.txt",firehol:"firehol_level1.txt",kev:"kev.json",epss:"epss.json"}}' \
+    >"$STATE/manifest.json" 2>/dev/null || true
+  printf '\n%sDone.%s Lookups only — nothing is auto-blocked.\n' "$G" "$X"
+}
+
+# ── feed inventory ───────────────────────────────────────────────────────────
+cmd_feeds() {
+  printf '%sDRAXOR INTEL%s — cached feeds in %s\n' "$B" "$X" "$STATE"
+  if [[ -s $STATE/last-refresh ]]; then printf '  last refresh: %s\n\n' "$(cat "$STATE/last-refresh")"; fi
+  local f found=0
+  for f in "$STATE"/*.txt "$STATE"/*.json; do
+    [[ -f $f ]] || continue
+    found=1
+    printf '  %-24s %8s entries  %6s\n' "$(basename "$f")" "$(feed_count "$f")" "$(du -h "$f" | cut -f1)"
+  done
+  (( found )) || printf '  %snone yet — run: draxor intel refresh%s\n' "$D" "$X"
+}
+
+# ── helpers for lookups ──────────────────────────────────────────────────────
+detect_type() {
+  local i=$1
+  if [[ $i =~ ^CVE-[0-9]{4}-[0-9]{4,}$ ]]; then echo cve
+  elif [[ $i =~ ^https?:// ]]; then echo url
+  elif [[ $i =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then echo ip
+  elif [[ $i =~ ^[0-9a-fA-F]{32}$ || $i =~ ^[0-9a-fA-F]{40}$ || $i =~ ^[0-9a-fA-F]{64}$ ]]; then echo hash
+  elif [[ $i =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]; then echo domain
+  else echo unknown; fi
+}
+
+local_blocklist_hit() {
+  local ip=$1
+  python3 - "$ip" "$STATE" <<'PY'
+import ipaddress, os, sys
+ip = ipaddress.ip_address(sys.argv[1])
+base = sys.argv[2]
+for name in ("feodo.txt", "spamhaus-drop.txt", "cins.txt", "tor-exits.txt", "firehol_level1.txt"):
+    path = os.path.join(base, name)
+    if not os.path.isfile(path):
+        continue
+    with open(path, errors="ignore") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s[0] in "#;":
+                continue
+            token = s.split()[0]
+            try:
+                if "/" in token:
+                    if ip in ipaddress.ip_network(token, strict=False):
+                        raise SystemExit(0)
+                elif ip == ipaddress.ip_address(token):
+                    raise SystemExit(0)
+            except ValueError:
+                pass
+raise SystemExit(1)
+PY
+}
+
+cmd_check() {
+  local ioc=${1:-}
+  local want_json=0
+  [[ ${2:-} == --json ]] && want_json=1
+  if [[ -z $ioc ]]; then
+    printf 'usage: draxor intel check <ip|domain|url|hash|cve> [--json]\n' >&2
+    return 2
+  fi
+  local type; type=$(detect_type "$ioc")
+  local -a src=()
+  local score=0
+  add() { src+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"$'\t'"$5"); score=$((score + $5)); }
+
+  if [[ $type == ip ]]; then
+    # Local blocklists (CIDR-aware).
+    if local_blocklist_hit "$ioc"; then
+      add "local-feeds" "malicious" "listed in a local blocklist" "" 60
+    else
+      add "local-feeds" "info" "not in local blocklists" "" 0
+    fi
+    # Shodan InternetDB (keyless).
+    local sj; sj=$(curl -sS --max-time 12 "https://internetdb.shodan.io/$ioc" 2>/dev/null)
+    if [[ -n $sj ]] && jq -e . >/dev/null 2>&1 <<<"$sj"; then
+      local ports vulns tags pts vd
+      ports=$(jq -r '(.ports // []) | join(",")' <<<"$sj")
+      vulns=$(jq -r '(.vulns // []) | length' <<<"$sj")
+      tags=$(jq -r '(.tags // []) | join(",")' <<<"$sj")
+      vd=info; pts=0
+      if [[ ${vulns:-0} -gt 0 ]]; then vd=suspicious; pts=15; fi
+      add "shodan-internetdb" "$vd" "ports=${ports:-none} vulns=${vulns:-0} tags=${tags:-none}" "https://www.shodan.io/host/$ioc" "$pts"
+    fi
+    # GreyNoise Community (keyless; key adds rate limit).
+    local gn; gn=$(curl -sS --max-time 12 ${GREYNOISE_API_KEY:+-H "key: $GREYNOISE_API_KEY"} "https://api.greynoise.io/v3/community/$ioc" 2>/dev/null)
+    if [[ -n $gn ]] && jq -e . >/dev/null 2>&1 <<<"$gn"; then
+      local cls noise riot msg
+      cls=$(jq -r '.classification // empty' <<<"$gn")
+      noise=$(jq -r '.noise // false' <<<"$gn")
+      riot=$(jq -r '.riot // false' <<<"$gn")
+      msg=$(jq -r '.message // empty' <<<"$gn")
+      if [[ $cls == malicious ]]; then
+        add "greynoise" "malicious" "classification=malicious noise=$noise riot=$riot" "https://viz.greynoise.io/ip/$ioc" 50
+      elif [[ $noise == true ]]; then
+        add "greynoise" "suspicious" "internet background noise" "https://viz.greynoise.io/ip/$ioc" 10
+      else
+        add "greynoise" "info" "${msg:-not observed}" "https://viz.greynoise.io/ip/$ioc" 0
+      fi
+    fi
+    # AbuseIPDB (key).
+    if [[ -n ${ABUSEIPDB_API_KEY:-} ]]; then
+      local ab; ab=$(curl -sS --max-time 15 -G "https://api.abuseipdb.com/api/v2/check" \
+        --data-urlencode "ipAddress=$ioc" --data-urlencode "maxAgeInDays=90" \
+        -H "Key: $ABUSEIPDB_API_KEY" -H "Accept: application/json" 2>/dev/null)
+      if [[ -n $ab ]] && jq -e '.data' >/dev/null 2>&1 <<<"$ab"; then
+        local sc rp vd=info pts=0
+        sc=$(jq -r '.data.abuseConfidenceScore // 0' <<<"$ab")
+        rp=$(jq -r '.data.totalReports // 0' <<<"$ab")
+        if [[ ${sc:-0} -ge 50 ]]; then vd=malicious; pts=50
+        elif [[ ${sc:-0} -ge 25 ]]; then vd=suspicious; pts=20; fi
+        add "abuseipdb" "$vd" "confidence=$sc reports=$rp" "https://www.abuseipdb.com/check/$ioc" "$pts"
+      fi
+    fi
+  fi
+
+  if [[ $type == domain || $type == url || $type == hash ]]; then
+    # AlienVault OTX (keyless; key raises limits).
+    local otx_type=""
+    case $type in
+      domain) otx_type=domain ;;
+      hash) otx_type=file ;;
+      url) otx_type=url ;;
+    esac
+    if [[ -n $otx_type ]]; then
+      local enc; enc=$(jq -rn --arg v "$ioc" '$v|@uri')
+      local otx; otx=$(curl -sS --max-time 20 ${OTX_API_KEY:+-H "X-OTX-API-KEY: $OTX_API_KEY"} \
+        "https://otx.alienvault.com/api/v1/indicators/$otx_type/$enc/general" 2>/dev/null)
+      if [[ -n $otx ]] && jq -e '.pulse_info' >/dev/null 2>&1 <<<"$otx"; then
+        local pulses rep vd=info pts=0
+        pulses=$(jq -r '.pulse_info.count // 0' <<<"$otx")
+        rep=$(jq -r '.reputation // 0' <<<"$otx")
+        if [[ ${pulses:-0} -ge 10 ]]; then vd=suspicious; pts=30
+        elif [[ ${pulses:-0} -gt 0 ]]; then vd=suspicious; pts=15; fi
+        add "alienvault-otx" "$vd" "pulses=$pulses reputation=$rep" "https://otx.alienvault.com/indicator/$otx_type/$enc" "$pts"
+      fi
+    fi
+    # URLhaus (abuse.ch key).
+    if [[ -n ${ABUSECH_AUTH_KEY:-} ]]; then
+      local uh="" uh_url="https://urlhaus-api.abuse.ch/v1/"
+      case $type in
+        url) uh_url+="url/"; uh=$(curl -sS --max-time 20 -H "Auth-Key: $ABUSECH_AUTH_KEY" --data-urlencode "url=$ioc" "$uh_url" 2>/dev/null) ;;
+        domain) uh_url+="host/"; uh=$(curl -sS --max-time 20 -H "Auth-Key: $ABUSECH_AUTH_KEY" --data-urlencode "host=$ioc" "$uh_url" 2>/dev/null) ;;
+        hash) uh_url+="payload/"; uh=$(curl -sS --max-time 20 -H "Auth-Key: $ABUSECH_AUTH_KEY" --data-urlencode "hash=$ioc" "$uh_url" 2>/dev/null) ;;
+      esac
+      if [[ -n $uh ]] && jq -e '.query_status' >/dev/null 2>&1 <<<"$uh"; then
+        local qs; qs=$(jq -r '.query_status' <<<"$uh")
+        if [[ $qs == ok ]]; then
+          add "urlhaus" "malicious" "known malware distribution" "https://urlhaus.abuse.ch/" 60
+        else
+          add "urlhaus" "info" "no record ($qs)" "https://urlhaus.abuse.ch/" 0
+        fi
+      fi
+      # ThreatFox (abuse.ch key).
+      local tf; tf=$(curl -sS --max-time 20 -H "Auth-Key: $ABUSECH_AUTH_KEY" -H "Content-Type: application/json" \
+        -d "{\"query\":\"search_ioc\",\"search_term\":\"$ioc\"}" "https://threatfox-api.abuse.ch/api/v1/" 2>/dev/null)
+      if [[ -n $tf ]] && jq -e '.query_status' >/dev/null 2>&1 <<<"$tf"; then
+        local tq; tq=$(jq -r '.query_status' <<<"$tf")
+        if [[ $tq == ok ]]; then
+          add "threatfox" "malicious" "known C2/malware IOC" "https://threatfox.abuse.ch/" 60
+        else
+          add "threatfox" "info" "no record ($tq)" "https://threatfox.abuse.ch/" 0
+        fi
+      fi
+    fi
+    # URLScan.io (key).
+    if [[ -n ${URLSCAN_API_KEY:-} && $type != hash ]]; then
+      local us; us=$(curl -sS --max-time 20 -H "API-Key: $URLSCAN_API_KEY" \
+        "https://urlscan.io/api/v1/search/?q=domain:$ioc" 2>/dev/null)
+      if [[ -n $us ]] && jq -e '.total' >/dev/null 2>&1 <<<"$us"; then
+        local tot; tot=$(jq -r '.total // 0' <<<"$us")
+        add "urlscan" "info" "scans=$tot" "https://urlscan.io/domain/$ioc" 0
+      fi
+    fi
+    # Hybrid Analysis (key; hashes).
+    if [[ -n ${HYBRID_ANALYSIS_API_KEY:-} && $type == hash ]]; then
+      local ha; ha=$(curl -sS --max-time 25 -X POST -H "api-key: $HYBRID_ANALYSIS_API_KEY" \
+        -H "Content-Type: application/x-www-form-urlencoded" --data-urlencode "hash=$ioc" \
+        "https://www.hybrid-analysis.com/api/v2/search/hash" 2>/dev/null)
+      if [[ -n $ha ]] && jq -e 'type=="array"' >/dev/null 2>&1 <<<"$ha"; then
+        local hs; hs=$(jq -r '.[0].threat_score // empty' <<<"$ha")
+        if [[ -n $hs ]]; then
+          if [[ ${hs:-0} -ge 70 ]]; then
+            add "hybrid-analysis" "malicious" "threat_score=$hs" "https://www.hybrid-analysis.com/" 50
+          else
+            add "hybrid-analysis" "info" "threat_score=$hs" "https://www.hybrid-analysis.com/" 0
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  if [[ $type == ip || $type == domain || $type == hash || $type == url ]]; then
+    # VirusTotal (key) — the broadest single verdict.
+    if [[ -n ${VIRUSTOTAL_API_KEY:-} ]]; then
+      local vt_path=""
+      case $type in
+        ip) vt_path="ip_addresses/$ioc" ;;
+        domain) vt_path="domains/$ioc" ;;
+        hash) vt_path="files/$ioc" ;;
+        url) vt_path="urls/$(printf '%s' "$ioc" | base64 -w0 | tr '+/' '-_' | tr -d '=')" ;;
+      esac
+      if [[ -n $vt_path ]]; then
+        local vt; vt=$(curl -sS --max-time 25 -H "x-apikey: $VIRUSTOTAL_API_KEY" \
+          "https://www.virustotal.com/api/v3/$vt_path" 2>/dev/null)
+        if [[ -n $vt ]] && jq -e '.data.attributes' >/dev/null 2>&1 <<<"$vt"; then
+          local mal sus vd=info pts=0
+          mal=$(jq -r '.data.attributes.last_analysis_stats.malicious // 0' <<<"$vt")
+          sus=$(jq -r '.data.attributes.last_analysis_stats.suspicious // 0' <<<"$vt")
+          if [[ ${mal:-0} -ge 3 ]]; then vd=malicious; pts=60
+          elif [[ ${mal:-0} -ge 1 ]]; then vd=suspicious; pts=20
+          elif [[ ${sus:-0} -gt 0 ]]; then vd=suspicious; pts=15; fi
+          add "virustotal" "$vd" "malicious=$mal suspicious=$sus" "https://www.virustotal.com/gui/search/$ioc" "$pts"
+        fi
+      fi
+    fi
+  fi
+
+  if [[ $type == cve ]]; then
+    # CISA KEV (cached) + FIRST EPSS (live).
+    if [[ -s $STATE/kev.json ]]; then
+      local kev=""
+      if jq -e '.cves' "$STATE/kev.json" >/dev/null 2>&1; then
+        kev=$(jq -r --arg c "$ioc" '.cves[$c] // empty | "\(.name) | added \(.added) | due \(.due)"' "$STATE/kev.json" 2>/dev/null | head -1)
+      else
+        kev=$(jq -r --arg c "$ioc" \
+          '.vulnerabilities[]? | select(.cveID == $c) | "\(.vulnerabilityName) | added \(.dateAdded) | due \(.dueDate)"' \
+          "$STATE/kev.json" 2>/dev/null | head -1)
+      fi
+      if [[ -n $kev ]]; then
+        add "cisa-kev" "malicious" "$kev" "https://www.cisa.gov/known-exploited-vulnerabilities-catalog" 70
+      else
+        add "cisa-kev" "info" "not in the KEV catalogue" "https://www.cisa.gov/known-exploited-vulnerabilities-catalog" 0
+      fi
+    fi
+    local ep; ep=$(curl -sS --max-time 12 "https://api.first.org/data/v1/epss?cve=$ioc" 2>/dev/null)
+    if [[ -n $ep ]] && jq -e '.data' >/dev/null 2>&1 <<<"$ep"; then
+      local sc pct vd=info pts=0
+      sc=$(jq -r '.data[0].epss // empty' <<<"$ep")
+      pct=$(jq -r '.data[0].percentile // empty' <<<"$ep")
+      if [[ -n $sc ]]; then
+        if awk -v v="$sc" 'BEGIN{exit !(v>=0.9)}'; then vd=suspicious; pts=35
+        elif awk -v v="$sc" 'BEGIN{exit !(v>=0.7)}'; then vd=suspicious; pts=20; fi
+        local sc_disp pct_disp
+        sc_disp=$(awk -v v="$sc" 'BEGIN{printf "%.4f", v}')
+        pct_disp=$(awk -v v="${pct:-0}" 'BEGIN{printf "%.4f", v}')
+        add "first-epss" "$vd" "EPSS=$sc_disp percentile=$pct_disp" "https://api.first.org/data/v1/epss?cve=$ioc" "$pts"
+      fi
+    fi
+  fi
+
+  (( score > 100 )) && score=100
+  local verdict=unknown color=$D
+  if (( score >= 50 )); then verdict=malicious; color=$R
+  elif (( score >= 20 )); then verdict=suspicious; color=$Y
+  elif (( ${#src[@]} > 0 )); then verdict=clean; color=$G
+  fi
+
+  local at; at=$(date -Is)
+  local sources_json
+  sources_json=$(printf '%s\n' "${src[@]}" | jq -R -s \
+    'split("\n") | map(select(length > 0) | split("\t") | {source:.[0], verdict:.[1], detail:.[2], link:.[3], points:(.[4] | tonumber)})')
+
+  local record
+  record=$(jq -n --arg ioc "$ioc" --arg type "$type" --arg verdict "$verdict" \
+    --argjson score "$score" --arg at "$at" --argjson sources "$sources_json" \
+    '{ioc:$ioc,type:$type,verdict:$verdict,score:$score,checked_at:$at,sources:$sources}')
+
+  jq -c . <<<"$record" >>"$ARSENAL/lookups.jsonl"
+  if [[ -x $LEDGER ]]; then
+    "$LEDGER" add "intel check $type $ioc -> $verdict ($score)" >/dev/null 2>&1 || true
+  fi
+
+  if (( want_json )); then
+    printf '%s\n' "$record"
+    return 0
+  fi
+
+  printf '%sDRAXOR INTEL%s :: %s (%s)\n' "$B" "$X" "$ioc" "$type"
+  printf 'verdict: %s%s%s  score: %s/100\n' "$color" "${verdict^^}" "$X" "$score"
+  local row s v d l p
+  while IFS=$'\t' read -r s v d l p; do
+    [[ -z ${s:-} ]] && continue
+    case $v in
+      malicious) printf '  %s%-18s%s %-10s %s\n' "$R" "$s" "$X" "$v" "$d" ;;
+      suspicious) printf '  %s%-18s%s %-10s %s\n' "$Y" "$s" "$X" "$v" "$d" ;;
+      *) printf '  %s%-18s%s %-10s %s\n' "$D" "$s" "$X" "$v" "$d" ;;
+    esac
+  done < <(printf '%s\n' "${src[@]}")
+}
+
+# ── status / test ────────────────────────────────────────────────────────────
+cmd_status() {
+  printf '%sDRAXOR INTEL%s — status\n' "$B" "$X"
+  if [[ -s $STATE/last-refresh ]]; then
+    printf '  last refresh   %s\n' "$(cat "$STATE/last-refresh")"
+  else
+    printf '  last refresh   %snever — run: draxor intel refresh%s\n' "$D" "$X"
+  fi
+  printf '  feeds          %s files in %s\n' "$(find "$STATE" -maxdepth 1 -type f \( -name '*.txt' -o -name '*.json' \) 2>/dev/null | wc -l)" "$STATE"
+  if [[ -s $STATE/kev.json ]]; then printf '  CISA KEV       %s entries\n' "$(feed_count "$STATE/kev.json")"; fi
+  if [[ -s $STATE/epss.json ]]; then printf '  EPSS cache     %s entries\n' "$(feed_count "$STATE/epss.json")"; fi
+  local n=0
+  [[ -s $ARSENAL/lookups.jsonl ]] && n=$(wc -l <"$ARSENAL/lookups.jsonl")
+  printf '  IOC lookups    %s recorded\n' "$n"
+  local set=0 total=8
+  for v in VIRUSTOTAL_API_KEY ABUSEIPDB_API_KEY ABUSECH_AUTH_KEY OTX_API_KEY GREYNOISE_API_KEY SHODAN_API_KEY URLSCAN_API_KEY HYBRID_ANALYSIS_API_KEY; do
+    [[ -n ${!v:-} ]] && set=$((set+1))
+  done
+  printf '  API keys       %s/%s optional providers configured\n' "$set" "$total"
+  printf '  ledger         %s\n' "$([[ -x $LEDGER ]] && echo "$LEDGER" || echo 'missing')"
+  printf '\n%sRun `draxor intel keys` for the provider list.%s\n' "$D" "$X"
+}
+
+cmd_test() {
+  printf '%sDRAXOR INTEL%s — provider reachability\n' "$B" "$X"
+  local code
+  probe() {
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$1" 2>/dev/null || echo 000)
+    printf '  %-22s HTTP %s\n' "$2" "$code"
+  }
+  probe "https://internetdb.shodan.io/8.8.8.8" "Shodan InternetDB"
+  probe "https://api.greynoise.io/v3/community/8.8.8.8" "GreyNoise Community"
+  probe "https://otx.alienvault.com/api/v1/indicators/IPv4/8.8.8.8/general" "AlienVault OTX"
+  probe "https://feodotracker.abuse.ch/downloads/ipblocklist.txt" "Feodo Tracker"
+  probe "https://iplists.firehol.org/files/firehol_level1.netset" "FireHOL level1"
+  probe "https://www.spamhaus.org/drop/drop.txt" "Spamhaus DROP"
+  probe "https://api.first.org/data/v1/epss?cve=CVE-2021-44228" "FIRST EPSS"
+  printf '\n%sKeyed providers%s\n' "$C" "$X"
+  local k
+  test_key() {
+    local var=$1 label=$2 url=$3
+    if [[ -z ${!var:-} ]]; then
+      printf '  %-22s %sskip (no key)%s\n' "$label" "$D" "$X"
+    else
+      code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -H "$4" "$url" 2>/dev/null || echo 000)
+      printf '  %-22s HTTP %s\n' "$label" "$code"
+    fi
+  }
+  test_key VIRUSTOTAL_API_KEY "VirusTotal" "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8" "x-apikey: ${VIRUSTOTAL_API_KEY:-}"
+  test_key ABUSEIPDB_API_KEY "AbuseIPDB" "https://api.abuseipdb.com/api/v2/check?ipAddress=8.8.8.8" "Key: ${ABUSEIPDB_API_KEY:-}"
+  test_key ABUSECH_AUTH_KEY "abuse.ch URLhaus" "https://urlhaus-api.abuse.ch/v1/urls/recent/" "Auth-Key: ${ABUSECH_AUTH_KEY:-}"
+  test_key OTX_API_KEY "AlienVault OTX key" "https://otx.alienvault.com/api/v1/indicators/IPv4/8.8.8.8/general" "X-OTX-API-KEY: ${OTX_API_KEY:-}"
+  test_key GREYNOISE_API_KEY "GreyNoise key" "https://api.greynoise.io/v3/community/8.8.8.8" "key: ${GREYNOISE_API_KEY:-}"
+  test_key SHODAN_API_KEY "Shodan key" "https://api.shodan.io/api-info?key=${SHODAN_API_KEY:-}" "X-Noop: 1"
+  test_key URLSCAN_API_KEY "URLScan key" "https://urlscan.io/api/v1/search/?q=domain:example.com" "API-Key: ${URLSCAN_API_KEY:-}"
+  test_key HYBRID_ANALYSIS_API_KEY "Hybrid Analysis key" "https://www.hybrid-analysis.com/api/v2/search/hash" "api-key: ${HYBRID_ANALYSIS_API_KEY:-}"
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+case "${1:-}" in
+  ""|status)    cmd_status ;;
+  refresh|update) cmd_refresh ;;
+  feeds|list)   cmd_feeds ;;
+  keys|key)     cmd_keys ;;
+  setup)        cmd_setup ;;
+  test|probe)   cmd_test ;;
+  check|lookup) shift; cmd_check "$@" ;;
+  help|-h|--help)
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)
+    printf 'unknown command: %s\n' "$1" >&2
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2 ;;
+esac

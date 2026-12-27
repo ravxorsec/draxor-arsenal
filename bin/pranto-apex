@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# DRAXOR COMMAND CENTER — operations orchestrator (by Pranto).
+#
+#   draxor status [--json]       mode, threat index, MCP, scope, reports
+#   draxor warroom [--execute]   WARROOM: MCP up + operational brief
+#   draxor aegis                 AEGIS: repair + full checks + brief
+#   draxor standby               stop offensive services, idle state
+#   draxor mcp up|down|status    control plane for the registered MCP servers
+#   draxor brief                 rewrite the brief for the current mode
+#   draxor console               fzf command deck
+#
+# Scope is enforced by pranto-arsenal before any tool runs. Nothing here
+# auto-exploits a target; WARROOM prepares the engagement and starts the MCP
+# control plane, and only with --execute does it launch scoped recon.
+set -uo pipefail
+
+STATE="${HOME}/.local/share/pranto-arsenal"
+OPS="${STATE}/ops-state.json"
+MCP="${HOME}/.config/pranto-arsenal/mcp.json"
+SCOPE="${HOME}/.config/pranto-arsenal/scope.txt"
+BRIEFS="${HOME}/arsenal/ops"
+HEX_UNIT="pranto-hexstrike.service"
+HEX_HEALTH="http://127.0.0.1:8888/health"
+SEC_CTL="/usr/local/sbin/pranto-security-ctl"
+mkdir -p "$STATE" "$BRIEFS"
+
+RED=$'\033[38;5;203m'; BLU=$'\033[38;5;75m'; GRN=$'\033[38;5;78m'
+YEL=$'\033[38;5;214m'; DIM=$'\033[38;5;245m'; BOLD=$'\033[1m'; RST=$'\033[0m'
+have() { command -v "$1" >/dev/null 2>&1; }
+sudo_n() { sudo -n "$@" 2>/dev/null; }
+
+brand() {
+  printf '%s\n' "${RED}${BOLD}  ██████╗ ██████╗  █████╗ ██╗  ██╗ ██████╗ ██████╗${RST}"
+  printf '%s\n' "${RED}${BOLD}  ██╔══██╗██╔══██╗██╔══██╗╚██╗██╔╝██╔═══██╗██╔══██╗${RST}"
+  printf '%s\n' "${RED}${BOLD}  ██║  ██║██████╔╝███████║ ╚███╔╝ ██║   ██║██████╔╝${RST}"
+  printf '%s\n' "${RED}${BOLD}  ██║  ██║██╔══██╗██╔══██║ ██╔██╗ ██║   ██║██╔══██╗${RST}"
+  printf '%s\n' "${RED}${BOLD}  ██████╔╝██║  ██║██║  ██║██╔╝ ██╗╚██████╔╝██║  ██║${RST}"
+  printf '%s\n' "${DIM}  DRAXOR COMMAND CENTER · BY PRANTO${RST}"
+}
+
+state_get() { [ -s "$OPS" ] && jq -r "$1 // empty" "$OPS" 2>/dev/null; }
+
+state_set() {  # mode|phase|note
+  local mode="$1" phase="${2:-}" note="${3:-}"
+  jq -n --arg mode "$mode" --arg phase "$phase" --arg note "$note" \
+        --arg since "$(date -Is)" \
+    '{mode:$mode, phase:$phase, note:$note, since:$since}' > "$OPS.tmp" \
+    && mv "$OPS.tmp" "$OPS"
+}
+
+threat_index() {
+  local kev high score post
+  kev=$(jq -r '.kev_hits // 0' "${STATE}/exposure/last.json" 2>/dev/null || echo 0)
+  high=$(jq -r '.counts.high // 0' "${STATE}/sweep-last.json" 2>/dev/null || echo 0)
+  post=$(jq -r '.score // 50' "${STATE}/posture-last.json" 2>/dev/null || echo 50)
+  score=$(( kev * 25 + (100 - post) / 2 + high * 15 ))
+  [ "$score" -gt 100 ] && score=100
+  printf '%s' "$score"
+}
+
+threat_label() {
+  local s="$1"
+  if [ "$s" -ge 70 ]; then echo "CRITICAL"; elif [ "$s" -ge 40 ]; then echo "ELEVATED"; else echo "GUARDED"; fi
+}
+
+# ── MCP control plane ───────────────────────────────────────────────────────
+mcp_hex_active() { systemctl --user is-active --quiet "$HEX_UNIT" 2>/dev/null; }
+
+mcp_hex_json() {
+  local active=false health=false tools=0
+  mcp_hex_active && active=true
+  local raw
+  raw=$(curl -fsS -m 5 "$HEX_HEALTH" 2>/dev/null || true)
+  if [ -n "$raw" ] && jq -e . >/dev/null 2>&1 <<<"$raw"; then
+    health=true
+    tools=$(jq -r '[.category_stats[]?.available] | add // 0' <<<"$raw" 2>/dev/null || echo 0)
+  fi
+  printf '{"unit":"%s","active":%s,"health":%s,"tools_available":%s}' "$HEX_UNIT" "$active" "$health" "${tools:-0}"
+}
+
+count_json_servers() { jq -r "($1 // {}) | length" "$2" 2>/dev/null || echo 0; }
+mcp_counts_json() {
+  local claude=0 codex=0 gemini=0 qwen=0 opencode=0 crush=0 copilot=0
+  [ -f "$HOME/.claude.json" ] && claude=$(count_json_servers '.mcpServers' "$HOME/.claude.json")
+  [ -f "$HOME/.codex/config.toml" ] && codex=$(grep -cE '^\[mcp_servers\.' "$HOME/.codex/config.toml" 2>/dev/null || true)
+  [ -f "$HOME/.gemini/settings.json" ] && gemini=$(count_json_servers '.mcpServers' "$HOME/.gemini/settings.json")
+  [ -f "$HOME/.qwen/settings.json" ] && qwen=$(count_json_servers '.mcpServers' "$HOME/.qwen/settings.json")
+  [ -f "$HOME/.config/opencode/opencode.json" ] && opencode=$(count_json_servers '.mcp' "$HOME/.config/opencode/opencode.json")
+  [ -f "$HOME/.copilot/mcp-config.json" ] && copilot=$(count_json_servers '.mcpServers' "$HOME/.copilot/mcp-config.json")
+  [ -f "$HOME/.config/crush/crushrc" ] && crush=$(grep -cE '^\s*mcp add ' "$HOME/.config/crush/crushrc" 2>/dev/null || true)
+  local total=$((claude + codex + gemini + qwen + opencode + crush + copilot))
+  printf '{"claude":%s,"codex":%s,"gemini":%s,"qwen":%s,"opencode":%s,"crush":%s,"copilot":%s,"total":%s}' \
+    "${claude:-0}" "${codex:-0}" "${gemini:-0}" "${qwen:-0}" "${opencode:-0}" "${crush:-0}" "${copilot:-0}" "$total"
+}
+
+mcp_up() {
+  printf '%s\n' "${DIM}MCP control plane: starting HexStrike…${RST}"
+  systemctl --user start "$HEX_UNIT" >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 20); do
+    curl -fsS -m 3 "$HEX_HEALTH" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  if curl -fsS -m 5 "$HEX_HEALTH" >/dev/null 2>&1; then
+    printf '  %sHexStrike online%s %s(loopback :8888)%s\n' "$GRN" "$RST" "$DIM" "$RST"
+  else
+    printf '  %sHexStrike did not answer on %s%s\n' "$YEL" "$HEX_HEALTH" "$RST"
+  fi
+  local missing=0
+  while IFS=$'\t' read -r name cmd; do
+    have "$cmd" || { printf '  %sMCP %-20s missing command: %s%s\n' "$YEL" "$name" "$cmd" "$RST"; missing=$((missing+1)); }
+  done < <(jq -r '.servers | to_entries[] | [.key, .value.command] | @tsv' "$MCP" 2>/dev/null)
+  [ "$missing" -eq 0 ] && printf '  %sall registered MCP launchers resolvable%s\n' "$GRN" "$RST"
+  return 0
+}
+
+mcp_down() {
+  systemctl --user stop "$HEX_UNIT" >/dev/null 2>&1 || true
+  printf '%s\n' "${DIM}MCP offensive server stopped (stdio servers start per agent session).${RST}"
+}
+
+mcp_status() {
+  local hex counts
+  hex=$(mcp_hex_json)
+  counts=$(mcp_counts_json)
+  if [ "${1:-}" = "--json" ]; then
+    jq -n --argjson hex "$hex" --argjson counts "$counts" '{hexstrike:$hex, registrations:$counts}'
+    return 0
+  fi
+  printf '%s\n' "${BOLD}MCP control plane${RST}"
+  printf '  hexstrike   %s\n' "$(jq -r 'if .health then "online (health ok)" elif .active then "starting" else "stopped" end' <<<"$hex")"
+  printf '  tools       %s available\n' "$(jq -r .tools_available <<<"$hex")"
+  printf '  registered  claude %s · codex %s\n' "$(jq -r .claude <<<"$counts")" "$(jq -r .codex <<<"$counts")"
+  jq -r '.servers | to_entries[] | [.key, .value.role] | @tsv' "$MCP" 2>/dev/null |
+    while IFS=$'\t' read -r name role; do printf '  %-20s %s\n' "$name" "$role"; done
+}
+
+# ── scope / brief ───────────────────────────────────────────────────────────
+scope_entries() {
+  grep -v '^#' "$SCOPE" 2>/dev/null | grep -v '^[[:space:]]*$' | sed 's/[[:space:]]*$//'
+}
+
+write_brief() {
+  local mode="$1"
+  local file="$BRIEFS/brief-${mode}-$(date +%Y%m%d-%H%M%S).md"
+  local threats targets post exposure ioc mcphex
+  threats=$(threat_index); targets=$(scope_entries | paste -sd, -)
+  post=$(jq -r '.score // "?"' "${STATE}/posture-last.json" 2>/dev/null || echo "?")
+  exposure=$(jq -r '.total // 0' "${STATE}/exposure/last.json" 2>/dev/null || echo 0)
+  ioc=$(jq -r '.counts.high // 0' "${STATE}/sweep-last.json" 2>/dev/null || echo 0)
+  mcphex=$(mcp_hex_json)
+  {
+    printf '# DRAXOR COMMAND CENTER — %s\n\n' "${mode^^}"
+    printf '> OPERATOR · EFTEKHAR ALAM PRANTO  \n> DOCTRINE · SCOPE-GUARDED, LAB-ONLY OPERATIONS  \n> MODE · **CODE %s**  \n> GENERATED · %s  \n> THREAT INDEX · %s/100 (%s)\n\n' \
+      "${mode^^}" "$(date -Is)" "$threats" "$(threat_label "$threats")"
+    printf '## Authorised scope\n\n'
+    if [ -n "$targets" ]; then printf '`%s`\n\n' "$targets"; else printf '_empty — add targets to ~/.config/pranto-arsenal/scope.txt_\n\n'; fi
+    printf '## Control plane\n\n'
+    printf -- '- HexStrike: %s, %s tools available\n' \
+      "$(jq -r 'if .health then "online" else "offline" end' <<<"$mcphex")" "$(jq -r .tools_available <<<"$mcphex")"
+    printf -- '- MCP registrations: %s\n' "$(mcp_counts_json | jq -c .)"
+    printf -- '- Local: posture %s/100 · exposure %s advisories · IOC %s high\n\n' "$post" "$exposure" "$ioc"
+    if [ "$mode" = warroom ] || [ "$mode" = red ]; then
+      cat <<'EOF'
+## WARROOM — engagement sequence
+
+1. **Scope lock** — every command is refused unless the target is in `scope.txt`.
+2. **Surface** — `pranto-arsenal hunt <target>` (subdomains → ports → HTTP → crawl → nuclei).
+3. **Validate** — `pranto-arsenal recon <target>` for a fast second pass.
+4. **Exploit only with written authorisation** — `pranto-arsenal run <tool>` is interactive and scope-guarded.
+5. **Map** — `pranto-arsenal attack` for ATT&CK technique context; findings are logged under `~/arsenal/logs`.
+
+Rules of engagement: no denial of service, no data destruction, no third-party
+systems, no persistence on client hosts, and stop on any sign of production impact.
+
+MCP clients: Claude Code and Codex now expose `hexstrike`, `filesystem`,
+`memory`, `sequential-thinking`, `fetch` and `time`. Ask the agent to use
+hexstrike tools for tool orchestration; every launched tool still passes the
+scope guard at the APEX layer.
+EOF
+    else
+      cat <<'EOF'
+## AEGIS — defensive sequence
+
+1. **Repair** — re-apply kernel sysctls, restart firewall/ban/audit/USBGuard if they were down.
+2. **Detect** — posture scorecard, CVE exposure (KEV/EPSS), IOC sweep, integrity drift.
+3. **Recover** — review drift and alerts, then re-baseline only after confirming the change was yours.
+4. **Report** — notifications summarise the run; details stay in `~/.local/share/pranto-arsenal`.
+
+Escalation: any high IOC finding or KEV hit moves the threat index and raises a
+critical desktop notification.
+EOF
+    fi
+    printf '\n---\n_Generated by DRAXOR COMMAND CENTER. No target was contacted by this brief._\n'
+  } > "$file"
+  ln -sfn "$file" "$BRIEFS/latest-${mode}.md"
+  printf '%s' "$file"
+}
+
+# ── modes ───────────────────────────────────────────────────────────────────
+mode_red() {
+  local execute=0
+  [ "${1:-}" = "--execute" ] && execute=1
+  state_set warroom "engagement" "MCP up, scope locked"
+  printf '%s\n' "${RED}${BOLD}WARROOM — ENGAGEMENT MODE${RST}"
+  mcp_up
+  local brief
+  brief=$(write_brief warroom)
+  local count
+  count=$(scope_entries | wc -l)
+  printf '  %sscope%s %s authorised entr%s\n' "$DIM" "$RST" "$count" "$([ "$count" -eq 1 ] && echo y || echo ies)"
+  printf '  %sbrief%s %s\n' "$DIM" "$RST" "$brief"
+  if [ "$execute" -eq 1 ]; then
+    local ran=0
+    while IFS= read -r t; do
+      case "$t" in */*[0-9]*|*:*) continue ;; esac   # skip CIDR/URL forms in auto mode
+      [ "$ran" -ge 3 ] && break
+      printf '  %slaunching scoped hunt → %s%s\n' "$YEL" "$t" "$RST"
+      nohup "$HOME/.local/bin/pranto-arsenal" hunt "$t" \
+        >> "$BRIEFS/hunt-$(date +%Y%m%d-%H%M%S).log" 2>&1 &
+      ran=$((ran+1))
+    done < <(scope_entries)
+    [ "$ran" -eq 0 ] && printf '  %snothing auto-runnable in scope (loopback-only or CIDR)%s\n' "$DIM" "$RST"
+  else
+    printf '  %sauto-hunt is opt-in: draxor warroom --execute%s\n' "$DIM" "$RST"
+  fi
+  have notify-send && notify-send -u critical -a "DRAXOR" \
+    "WARROOM — engagement mode" "MCP online · threat $(threat_index)/100 · brief ready" >/dev/null 2>&1 || true
+}
+
+mode_blue() {
+  state_set aegis "defensive" "repair + checks"
+  printf '%s\n' "${BLU}${BOLD}AEGIS — DEFENSIVE MODE${RST}"
+  printf '  %srepairing core services…%s\n' "$DIM" "$RST"
+  sudo_n "$SEC_CTL" repair-core >/dev/null 2>&1 || true
+  mcp_down
+  printf '  %sposture…%s\n' "$DIM" "$RST"
+  "$HOME/.local/bin/pranto-posture" >/dev/null 2>&1 || true
+  printf '  %sexposure…%s\n' "$DIM" "$RST"
+  "$HOME/.local/bin/pranto-expose" --offline >/dev/null 2>&1 || true
+  printf '  %sIOC sweep…%s\n' "$DIM" "$RST"
+  "$HOME/.local/bin/pranto-sweep" >/dev/null 2>&1 || true
+  printf '  %sintegrity…%s\n' "$DIM" "$RST"
+  if [ ! -s "${STATE}/integrity/manifest.json" ]; then
+    "$HOME/.local/bin/pranto-integrity" init >/dev/null 2>&1 || true
+  fi
+  local user_drift=0 root_drift=0
+  "$HOME/.local/bin/pranto-integrity" check >/dev/null 2>&1 || user_drift=1
+  if sudo_n "$SEC_CTL" integrity-check >/dev/null 2>&1; then :; else root_drift=1; fi
+  if [ "$user_drift" -eq 0 ] && [ "$root_drift" -eq 0 ]; then
+    printf '    %sclean%s\n' "$GRN" "$RST"
+  else
+    printf '    %sdrift detected (user:%s root:%s)%s\n' "$YEL" "$user_drift" "$root_drift" "$RST"
+  fi
+  local brief
+  brief=$(write_brief aegis)
+  local score
+  score=$(threat_index)
+  printf '  %sthreat%s %s/100 (%s)\n' "$DIM" "$RST" "$score" "$(threat_label "$score")"
+  printf '  %sbrief%s %s\n' "$DIM" "$RST" "$brief"
+  have notify-send && notify-send -u normal -a "DRAXOR" \
+    "AEGIS — defensive cycle complete" "posture $(jq -r '.score // "?"' "${STATE}/posture-last.json" 2>/dev/null)/100 · drift user:${user_drift} root:${root_drift}" >/dev/null 2>&1 || true
+}
+
+mode_standdown() {
+  state_set standby "standby" "offensive services stopped"
+  mcp_down
+  printf '%s\n' "${DIM}${BOLD}STAND DOWN — idle state${RST}"
+  printf '  defensive monitoring remains active (security watch + timers)\n'
+  have notify-send && notify-send -u low -a "DRAXOR" "STANDBY" \
+    "Offensive MCP services stopped; monitoring stays online" >/dev/null 2>&1 || true
+}
+
+# ── status ──────────────────────────────────────────────────────────────────
+show_status() {
+  local json=0; [ "${1:-}" = "--json" ] && json=1
+  local mode since phase threats score post exposure kev ioc hex counts
+  mode=$(state_get .mode); mode=${mode:-idle}
+  since=$(state_get .since); phase=$(state_get .phase)
+  threats=$(threat_index); score="$threats"
+  post=$(jq -r '.score // 0' "${STATE}/posture-last.json" 2>/dev/null || echo 0)
+  exposure=$(jq -r '.total // 0' "${STATE}/exposure/last.json" 2>/dev/null || echo 0)
+  kev=$(jq -r '.kev_hits // 0' "${STATE}/exposure/last.json" 2>/dev/null || echo 0)
+  ioc=$(jq -r '.counts.high // 0' "${STATE}/sweep-last.json" 2>/dev/null || echo 0)
+  hex=$(mcp_hex_json); counts=$(mcp_counts_json)
+  if [ "$json" -eq 1 ]; then
+    jq -n --arg mode "$mode" --arg since "$since" --arg phase "$phase" \
+      --argjson threat "$score" --arg label "$(threat_label "$score")" \
+      --argjson posture "$post" --argjson exposure "$exposure" --argjson kev "$kev" \
+      --argjson ioc "$ioc" --argjson mcp "$(jq -n --argjson h "$hex" --argjson c "$counts" '{hexstrike:$h,registrations:$c}')" \
+      '{mode:$mode,since:$since,phase:$phase,threat:$threat,threat_label:$label,
+        posture:$posture,exposure:$exposure,kev:$kev,ioc_high:$ioc,mcp:$mcp,
+        scope:(input)}' <<<"$(printf '['; scope_entries | jq -R . | paste -sd, -; printf ']')"
+    return 0
+  fi
+  brand
+  local color="$DIM" label="STANDBY"
+  case "$mode" in red|warroom) color="$RED"; label="WARROOM" ;; blue|aegis) color="$BLU"; label="AEGIS" ;; esac
+  printf '\n  %s%-22s%s %s%s%s\n' "$color" "$label" "$RST" "$DIM" "${since:-no timestamp}" "$RST"
+  printf '  %-12s %s/100  %s\n' "THREAT" "$score" "$(threat_label "$score")"
+  printf '  %-12s %s/100\n' "POSTURE" "$post"
+  printf '  %-12s %s advisories · %s KEV\n' "EXPOSURE" "$exposure" "$kev"
+  printf '  %-12s %s high\n' "IOC" "$ioc"
+  printf '  %-12s %s\n' "MCP" "$(jq -r 'if .health then "hexstrike online" elif .active then "hexstrike starting" else "hexstrike stopped" end' <<<"$hex") · 7 agents · $(jq -r .total <<<"$counts") server slots"
+  printf '  %-12s %s entr%s\n' "SCOPE" "$(scope_entries | wc -l)" "$([ "$(scope_entries | wc -l)" -eq 1 ] && echo y || echo ies)"
+  printf '\n  %sdraxor warroom  ·  draxor aegis  ·  draxor status  ·  draxor brief%s\n' "$DIM" "$RST"
+}
+
+# ── console ─────────────────────────────────────────────────────────────────
+console() {
+  while true; do
+    clear; brand
+    local choice
+    choice=$(printf '%s\n' \
+      "◆ Status" "◆ WARROOM (prepare engagement)" "◆ WARROOM + auto scoped hunt" \
+      "◆ AEGIS (repair + checks)" "◆ Standby" "◆ MCP status" "◆ MCP up" \
+      "◆ MCP down" "◆ Open latest brief" "◆ Security controls" \
+      "◆ Open GUI" "◆ Exit" |
+      fzf --height=90% --reverse --prompt='DRAXOR > ' --header='DRAXOR COMMAND CENTER — command deck') || return 0
+    case "$choice" in
+      "◆ Status") clear; show_status; printf '\n%s' "${DIM}enter${RST}"; read -r _ ;;
+      "◆ WARROOM (prepare engagement)") clear; mode_red; printf '\n%s' "${DIM}enter${RST}"; read -r _ ;;
+      "◆ WARROOM + auto scoped hunt") clear; mode_red --execute; printf '\n%s' "${DIM}enter${RST}"; read -r _ ;;
+      "◆ AEGIS (repair + checks)") clear; mode_blue; printf '\n%s' "${DIM}enter${RST}"; read -r _ ;;
+      "◆ Standby") clear; mode_standdown; sleep 1 ;;
+      "◆ MCP status") clear; mcp_status; printf '\n%s' "${DIM}enter${RST}"; read -r _ ;;
+      "◆ MCP up") clear; mcp_up; printf '\n%s' "${DIM}enter${RST}"; read -r _ ;;
+      "◆ MCP down") clear; mcp_down; sleep 1 ;;
+      "◆ Open latest brief") clear; ${PAGER:-less} "$BRIEFS/latest-warroom.md" 2>/dev/null || ${PAGER:-less} "$BRIEFS/latest-aegis.md" 2>/dev/null || true ;;
+      "◆ Security controls") clear; "$HOME/.local/bin/pranto-security-menu" ;;
+      "◆ Open GUI") exec "$HOME/.local/bin/pranto-arsenal-gui" ;;
+      "◆ Exit"|"") return 0 ;;
+    esac
+  done
+}
+
+case "${1:-status}" in
+  status) show_status "${2:-}" ;;
+  warroom|red) shift; mode_red "$@" ;;
+  aegis|blue) mode_blue ;;
+  standby|standdown|down|idle) mode_standdown ;;
+  mode)
+    case "${2:-}" in
+      warroom|red) shift 2; mode_red "$@" ;;
+      aegis|blue) mode_blue ;;
+      standby|standdown|off|idle) mode_standdown ;;
+      *) echo "usage: draxor mode {warroom [--execute]|aegis|standby}" >&2; exit 2 ;;
+    esac
+    ;;
+  mcp)
+    case "${2:-status}" in
+      up) mcp_up ;;
+      down) mcp_down ;;
+      status) mcp_status "${3:-}" ;;
+      *) echo "usage: draxor mcp {up|down|status}" >&2; exit 2 ;;
+    esac
+    ;;
+  brief) write_brief "$(state_get .mode | sed 's/^$/aegis/')" ;;
+  console|tui) console ;;
+  *) echo "usage: draxor {status|warroom|aegis|standby|mcp|brief|console}" >&2; exit 2 ;;
+esac

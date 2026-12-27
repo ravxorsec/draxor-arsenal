@@ -1,0 +1,514 @@
+#!/usr/bin/env bash
+# PRANTO://SEC — operator console.
+# One keyboard-driven entry point for the installed security toolkit, the local
+# MITRE ATT&CK index, authorised-scope enforcement, wordlists and logging.
+#
+#   pranto-arsenal              interactive console
+#   pranto-arsenal list         every tool in the catalog
+#   pranto-arsenal check        verify each binary is installed
+#   pranto-arsenal attack       browse the ATT&CK matrix
+#   pranto-arsenal validate     run local detection-validation harness (sudo)
+#   pranto-arsenal intel        refresh keyless threat feeds
+#   pranto-arsenal expose       local CVE exposure (Arch advisories x KEV x EPSS)
+#   pranto-arsenal cve CVE-ID   one-CVE lookup: local advisory, KEV, EPSS
+#   pranto-arsenal posture      host hardening scorecard
+#   pranto-arsenal harden apply re-apply the safe kernel/firewall/audit set
+#   pranto-arsenal sweep        local IOC and persistence sweep
+#   pranto-arsenal report       one-screen machine status
+#   pranto-arsenal update       update Go tools, nuclei templates, exploitdb
+#   pranto-arsenal scope        show authorised scope
+#   pranto-arsenal gui          launch the graphical console
+set -euo pipefail
+
+CFG="${HOME}/.config/pranto-arsenal"
+STATE="${HOME}/.local/share/pranto-arsenal"
+CATALOG="${CFG}/tools.tsv"
+SCOPE="${CFG}/scope.txt"
+TECH="${STATE}/attack-techniques.json"
+LOGS="${HOME}/arsenal/logs"
+WORDLISTS="${HOME}/arsenal/wordlists"
+mkdir -p "$STATE" "$LOGS"
+
+RED=$'\033[38;5;203m'; DIM=$'\033[38;5;245m'; BOLD=$'\033[1m'; RST=$'\033[0m'
+have() { command -v "$1" >/dev/null 2>&1; }
+die() { printf '%s\n' "${RED}!${RST} $*" >&2; exit 1; }
+
+banner() {
+  printf '%s\n' "${RED}${BOLD}  ██████╗ ██████╗  █████╗ ███╗   ██╗████████╗ ██████╗     ███████╗███████╗ ██████╗${RST}"
+  printf '%s\n' "${RED}  ██╔══██╗██╔══██╗██╔══██╗████╗  ██║╚══██╔══╝██╔═══██╗    ██╔════╝██╔════╝██╔════╝${RST}"
+  printf '%s\n' "${RED}  ██████╔╝██████╔╝███████║██╔██╗ ██║   ██║   ██║   ██║    ███████╗█████╗  ██║     ${RST}"
+  printf '%s\n' "${RED}  ██╔═══╝ ██╔══██╗██╔══██║██║╚██╗██║   ██║   ██║   ██║    ╚════██║██╔══╝  ██║     ${RST}"
+  printf '%s\n' "${RED}  ██║     ██║  ██║██║  ██║██║ ╚████║   ██║   ╚██████╔╝    ███████║███████╗╚██████╗${RST}"
+  printf '%s\n' "${DIM}  ── operator console · authorised targets only · $(date '+%Y-%m-%d %H:%M') ──${RST}"
+}
+
+# ── catalog ──────────────────────────────────────────────────────────────────
+catalog_rows() { grep -v '^#' "$CATALOG" | grep -v '^[[:space:]]*$'; }
+categories() { catalog_rows | cut -f1 | awk '!seen[$0]++'; }
+
+list_tools() {
+  printf '%s\n' "${BOLD}CATEGORY     TOOL             STATUS   DESCRIPTION${RST}"
+  catalog_rows | while IFS=$'\t' read -r cat name bin desc example attack; do
+    if have "$bin"; then st="${RED}●${RST} ready"; else st="${DIM}○ missing${RST}"; fi
+        printf '%-12s %-16s %b  %s\n' "$cat" "$name" "$st" "$desc"
+  done
+}
+
+check_tools() {
+  local ok=0 miss=0
+  printf '%s\n' "${BOLD}PRANTO://SEC — arsenal check${RST}"
+  catalog_rows | while IFS=$'\t' read -r cat name bin desc example attack; do
+    if have "$bin"; then
+      printf '  %s%-16s%s %s\n' "$RED" "$name" "$RST" "$(command -v "$bin")"
+    else
+      printf '  %s%-16s%s MISSING (%s)\n' "$DIM" "$name" "$RST" "$bin"
+    fi
+  done
+  local missing=0
+  while IFS=$'\t' read -r _cat _name bin _rest; do have "$bin" || missing=$((missing+1)); done < <(catalog_rows)
+  printf '\n  %s%d tools catalogued · %d missing%s\n' "$DIM" "$(catalog_rows | wc -l)" "$missing" "$RST"
+  [ "$missing" -eq 0 ] || return 1
+}
+
+# ── scope ────────────────────────────────────────────────────────────────────
+scope_allows() {
+  local target="$1"
+  python3 - "$target" "$SCOPE" <<'PY'
+import ipaddress, sys, fnmatch
+target, path = sys.argv[1], sys.argv[2]
+def entries():
+    for line in open(path, encoding="utf-8", errors="ignore"):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            yield line
+def allowed(t):
+    try:
+        ip = ipaddress.ip_address(t)
+    except ValueError:
+        ip = None
+    for entry in entries():
+        if ip is not None:
+            try:
+                if ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                pass
+        if fnmatch.fnmatch(t, entry) or t == entry:
+            return True
+    return False
+sys.exit(0 if allowed(target) else 1)
+PY
+}
+
+show_scope() {
+  printf '%s\n' "${BOLD}Authorised scope${RST} ${DIM}(${SCOPE})${RST}"
+  grep -v '^#' "$SCOPE" | grep -v '^[[:space:]]*$' | sed 's/^/  /' || true
+  printf '%s\n' "${DIM}  Edit that file to add a lab or client range.${RST}"
+}
+
+# ── ATT&CK ───────────────────────────────────────────────────────────────────
+need_tech() {
+  [ -s "$TECH" ] || die "ATT&CK index missing. Run: pranto-arsenal update"
+}
+attack_show() {
+  local id="$1"
+  need_tech
+  jq -r --arg id "$id" '.[] | select(.id==$id) |
+    "\u001b[1;38;5;203m\(.id)  \(.name)\u001b[0m\n" +
+    "\u001b[38;5;245mtactics:\u001b[0m \(.tactics|join(", "))\n" +
+    "\u001b[38;5;245mplatforms:\u001b[0m \(.platforms|join(", "))\n" +
+    "\n\(.description)\n\n" +
+    "\u001b[38;5;245mdetection:\u001b[0m \(if .detection=="" then "— no technique-level detection text; check sub-techniques" else .detection end)\n" +
+    "\u001b[38;5;245mreference:\u001b[0m \(.url)"' "$TECH"
+}
+attack_browse() {
+  need_tech
+  local sel
+  sel="$(jq -r '.[] | "\(.id)\t\(.name)\t[\(.tactics|join(","))]"' "$TECH" |
+    fzf --height=95% --reverse --ansi --delimiter='\t' --with-nth=1,2,3 \
+        --prompt='ATT&CK > ' --header="$(jq 'length' "$TECH") techniques · enter to inspect" \
+        --preview "$0 attack-show {1}" 2>/dev/null || true)"
+  [ -n "$sel" ] || return 0
+  local id="${sel%%$'\t'*}"
+  clear
+  attack_show "$id"
+  printf '\n%s\n' "${DIM}Mapped arsenal tools:${RST}"
+  catalog_rows | awk -F'\t' -v id="$id" 'index($6, id) { printf "  %-16s %s\n", $2, $4 }'
+  printf '\n%s' "${DIM}press enter to return${RST}"; read -r _
+}
+
+attack_tool() {
+  local name="$1"
+  catalog_rows | awk -F'\t' -v n="$name" '$2==n {print $6}' | tr ',' '\n' | grep -v '^$' | while read -r id; do
+    need_tech
+    jq -r --arg id "$id" '.[] | select(.id==$id) | "  \(.id)  \(.name)  [\(.tactics|join(","))]"' "$TECH"
+  done
+}
+
+# ── actions ──────────────────────────────────────────────────────────────────
+launch_term() {
+  local cmd="$1"
+  if have foot; then
+    foot --app-id=pranto-arsenal -e bash -lc "$cmd"
+  elif have xdg-terminal-exec; then
+    xdg-terminal-exec bash -lc "$cmd"
+  else
+    bash -lc "$cmd"
+  fi
+}
+
+run_tool() {
+  local name="$1" bin="$2" example="$3"
+  local target cmd log
+  printf '%s\n' "${BOLD}${name}${RST} ${DIM}— ${4:-}${RST}"
+  printf '%s\n' "${DIM}example:${RST} ${example//\$T/<target>}"
+  printf '%s' "target (blank = 127.0.0.1): "
+  read -r target
+  target="${target:-127.0.0.1}"
+  if ! scope_allows "$target"; then
+    printf '%s\n' "${RED}blocked:${RST} ${target} is not in ${SCOPE}"
+    printf '%s\n' "${DIM}Add the range with:  \$EDITOR ${SCOPE}${RST}"
+    return 1
+  fi
+  cmd="${example//\$T/$target}"
+  printf '\n%s\n  %s\n%s' "${DIM}about to run:${RST}" "$cmd" "${DIM}press enter to launch, ctrl-c to abort${RST}"
+  read -r _
+  log="${LOGS}/$(date +%Y%m%d-%H%M%S)-${name}.log"
+  printf '# %s\n# %s\n# scope-approved: %s\n' "$(date -Is)" "$cmd" "$target" > "$log"
+  launch_term "set -o pipefail; $cmd 2>&1 | tee -a '$log'; echo; echo \"[exit \$?] log: $log\"; read -r -p 'press enter to close' _"
+}
+
+tool_menu() {
+  local name="$1"
+  local row
+  row="$(catalog_rows | awk -F'\t' -v n="$name" '$2==n')"
+  [ -n "$row" ] || die "unknown tool: $name"
+  IFS=$'\t' read -r cat tname bin desc example attack <<<"$row"
+  local choice
+  choice="$(printf '%s\n' "▸ Run against a target" "▸ Open reference / help" "▸ ATT&CK mapping" "▸ Copy example command" | fzf --height=40% --reverse --prompt="${name} > " --header="$desc")" || return 0
+  case "$choice" in
+    "▸ Run against a target") run_tool "$tname" "$bin" "$example" "$desc" ;;
+    "▸ Open reference / help") launch_term "man $bin 2>/dev/null || $bin --help 2>&1 | head -120; read -r -p 'enter to close' _" ;;
+    "▸ ATT&CK mapping") clear; printf '%s\n' "${BOLD}${name} — ATT&CK${RST}"; attack_tool "$tname"; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+    "▸ Copy example command") printf '%s' "${example//\$T/<target>}" | wl-copy && printf '%s\n' "${RED}copied${RST} ${example//\$T/<target>}"; sleep 1 ;;
+  esac
+}
+
+category_menu() {
+  local cat="$1" name
+  name="$(catalog_rows | awk -F'\t' -v c="$cat" '$1==c {printf "%-16s %s\n", $2, $4}' |
+    fzf --height=80% --reverse --prompt="${cat} > " --header="select a tool")" || return 0
+  [ -n "$name" ] || return 0
+  tool_menu "$(printf '%s' "$name" | awk '{print $1}')"
+}
+
+interactive() {
+  while true; do
+    clear
+    banner
+    local items choice
+    items="$( { categories | sed 's/^/▸ /'; printf '%s\n' \
+      "──────────────" \
+      "◆ Machine report" \
+      "◆ CVE exposure (KEV/EPSS)" \
+      "◆ Hardening scorecard" \
+      "◆ IOC sweep" \
+      "◆ ATT&CK matrix" \
+      "◆ Automated hunt (scoped domain)" \
+      "◆ Recon pipeline (scoped target)" \
+      "◆ Validate local detections" \
+      "◆ Refresh threat intel" \
+      "◆ Update tools & templates" \
+      "◆ Authorised scope" \
+      "◆ Arsenal check" \
+      "◆ Launch GUI" \
+      "◆ Exit" ; } )"
+    choice="$(printf '%s\n' "$items" | fzf --height=90% --reverse --prompt='console > ' --header='PRANTO://SEC — pick a category or action')" || exit 0
+    case "$choice" in
+      "▸ "*) category_menu "${choice#▸ }" ;;
+      "◆ Machine report") clear; full_report; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ CVE exposure (KEV/EPSS)") clear; expose --all; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ Hardening scorecard") clear; posture; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ IOC sweep") clear; sweep || true; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ ATT&CK matrix") attack_browse ;;
+      "◆ Automated hunt (scoped domain)") clear; printf '%s' 'target: '; read -r tgt; hunt "$tgt"; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ Recon pipeline (scoped target)") clear; printf '%s' 'target: '; read -r tgt; recon "$tgt"; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ Validate local detections") clear; sudo "$(dirname "$(readlink -f "$0")")/pranto-attack-validate" ;;
+      "◆ Refresh threat intel") clear; "$HOME/.local/bin/draxor-intel" refresh; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ Update tools & templates") clear; do_update; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ Authorised scope") clear; show_scope; printf '\n%s' "${DIM}press e to edit, enter to return${RST}"; read -r k; [ "$k" = e ] && "${EDITOR:-nano}" "$SCOPE" ;;
+      "◆ Arsenal check") clear; check_tools || true; printf '\n%s' "${DIM}enter to return${RST}"; read -r _ ;;
+      "◆ Launch GUI") "$0" gui ;;
+      "◆ Exit"|"") exit 0 ;;
+    esac
+  done
+}
+
+# ── recon pipeline ─────────────────────────────────────────────────────────
+recon() {
+  local target="${1:-}"
+  if [ -z "$target" ]; then printf '%s' "target: "; read -r target; fi
+  [ -n "$target" ] || die "no target"
+  scope_allows "$target" || die "${target} is not in ${SCOPE}"
+
+  local dir="${HOME}/arsenal/recon/$(printf '%s' "$target" | tr '/:' '__')-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$dir"
+  printf '%s\n' "${BOLD}PRANTO://SEC recon${RST} ${DIM}→ ${target}${RST}"
+  printf '%s\n' "${DIM}artifacts: ${dir}${RST}"
+
+  printf '\n%s\n' "${RED}[1/4]${RST} host + port discovery"
+  nmap -sT -Pn -T4 --top-ports 1000 -oA "${dir}/nmap" "$target" | sed -n '1,12p'
+
+  printf '\n%s\n' "${RED}[2/4]${RST} service versions on open ports"
+  local ports
+  ports="$(grep -oE '^[0-9]+/tcp[[:space:]]+open' "${dir}/nmap.nmap" 2>/dev/null | cut -d/ -f1 | paste -sd, -)"
+  if [ -n "$ports" ]; then
+    nmap -sT -Pn -sV -p "$ports" -oA "${dir}/services" "$target" | sed -n '1,20p'
+  else
+    printf '%s\n' "  no open TCP ports in the top 1000"
+  fi
+
+  printf '\n%s\n' "${RED}[3/4]${RST} HTTP probe"
+  if have httpx && [ -n "$ports" ]; then
+    printf '%s\n' "$target" | httpx -ports "$ports" -tech-detect -status-code -title -silent | tee "${dir}/http.txt" || true
+  else
+    printf '%s\n' "  httpx not installed or no open ports"
+  fi
+
+  printf '\n%s\n' "${RED}[4/4]${RST} nuclei triage (critical/high/medium)"
+  if have nuclei && [ -s "${dir}/http.txt" ]; then
+    awk '{print $1}' "${dir}/http.txt" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^https?://' \
+      | nuclei -severity critical,high,medium -timeout 5 -retries 0 -rate-limit 150 \
+          -silent -stats -o "${dir}/nuclei.txt" || true
+    printf '%s\n' "  findings: ${dir}/nuclei.txt"
+  else
+    printf '%s\n' "  nothing web-facing to scan"
+  fi
+
+  printf '\n%s\n' "${BOLD}done${RST} ${DIM}${dir}${RST}"
+}
+
+# ── automated hunt ─────────────────────────────────────────────────────────
+# Chained, scope-guarded recon across the full surface: names -> ports -> HTTP ->
+# crawled URLs -> template triage. Every stage writes artifacts and is skipped
+# cleanly when its tool is missing. Stops before any exploitation.
+hunt() {
+  local target="${1:-}" xss=0
+  [ "${2:-}" = "--xss" ] && xss=1
+  if [ -z "$target" ]; then printf '%s' 'target (domain or IP): '; read -r target; fi
+  [ -n "$target" ] || die "no target"
+  scope_allows "$target" || die "${target} is not in ${SCOPE}"
+  local dir="${HOME}/arsenal/recon/hunt-$(printf '%s' "$target" | tr '/:' '__')-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$dir"
+  printf '%s\n' "${BOLD}${RED}PRANTO://SEC automated hunt${RST} ${DIM}→ ${target}${RST}"
+  printf '%s\n' "${DIM}artifacts: ${dir}${RST}"
+  printf '%s\n' "${DIM}ATT&CK: T1595.002 active scan · T1590.002 DNS · T1595.003 content · T1046 ports${RST}"
+
+  local hosts="${dir}/hosts.txt"
+  printf '\n%s\n' "${RED}[1/5]${RST} asset discovery"
+  if printf '%s' "$target" | grep -qE '^[0-9a-fA-F:.]+$'; then
+    printf '%s\n' "$target" > "$hosts"
+    printf '%s\n' "  IP target — skipping passive subdomain enumeration"
+  else
+    printf '%s\n' "$target" > "$hosts"
+    if have subfinder; then
+      subfinder -d "$target" -silent 2>/dev/null | sort -u >> "$hosts" || true
+    fi
+    sort -u "$hosts" -o "$hosts"
+    printf '  %s hosts/subdomains\n' "$(wc -l < "$hosts")"
+  fi
+
+  printf '\n%s\n' "${RED}[2/5]${RST} port discovery (connect scan)"
+  local ports="${dir}/ports.txt"
+  if have naabu; then
+    naabu -list "$hosts" -top-ports 1000 -s connect -silent -o "$ports" 2>/dev/null || true
+    printf '  %s open host:port entries\n' "$(grep -c . "$ports" 2>/dev/null || true)"
+  else
+    printf '%s\n' "  naabu missing"
+  fi
+
+  printf '\n%s\n' "${RED}[3/5]${RST} HTTP fingerprint"
+  local urls="${dir}/urls.txt"
+  if have httpx && [ -s "$ports" ]; then
+    httpx -l "$ports" -tech-detect -status-code -title -silent -threads 40 2>/dev/null | tee "${dir}/http.txt" \
+      | awk '{print $1}' | grep -E '^https?://' | sort -u > "$urls" || true
+    printf '  %s live web endpoints\n' "$(grep -c . "$urls" 2>/dev/null || true)"
+  else
+    printf '%s\n' "  no web surface found or httpx missing"
+  fi
+
+  printf '\n%s\n' "${RED}[4/5]${RST} URL and parameter crawl"
+  local crawled="${dir}/crawled.txt"
+  if have katana && [ -s "$urls" ]; then
+    katana -list "$urls" -d 2 -silent -jc 2>/dev/null | sort -u > "$crawled" || true
+    printf '  %s URLs discovered\n' "$(grep -c . "$crawled" 2>/dev/null || true)"
+  else
+    : > "$crawled"
+    printf '%s\n' "  nothing to crawl"
+  fi
+
+  printf '\n%s\n' "${RED}[5/5]${RST} template triage (critical/high/medium)"
+  if have nuclei && [ -s "$urls" ]; then
+    # Bound the template x host product: a 7k-template sweep across every
+    # crawled URL can run for hours. Curated tags over the first 40 targets
+    # keeps an automated hunt in the minutes range.
+    cat "$urls" "$crawled" 2>/dev/null | sort -u > "${dir}/all-urls.txt" || true
+    head -5 "${dir}/all-urls.txt" > "${dir}/targets.txt" || true
+    nuclei -list "${dir}/targets.txt" -severity critical,high,medium \
+        -tags cve,exposure,misconfig,default-login -timeout 4 -retries 0 \
+        -rate-limit 400 -concurrency 60 -bulk-size 40 -max-host-error 10 \
+        -stats -stats-interval 30 -silent -o "${dir}/nuclei.txt" || true
+    printf '  findings: %s\n' "$(grep -c . "${dir}/nuclei.txt" 2>/dev/null || true)"
+  fi
+
+  if [ "$xss" -eq 1 ] && have dalfox && [ -s "$crawled" ]; then
+    printf '\n%s\n' "${RED}[+ ]${RST} parameter XSS triage"
+    grep -E '=' "$crawled" | sort -u > "${dir}/params.txt" || true
+    head -50 "${dir}/params.txt" \
+      | dalfox scan --silence --skip-bav --timeout 10 -o "${dir}/xss.txt" 2>/dev/null || true
+    printf '  findings: %s\n' "$(grep -c . "${dir}/xss.txt" 2>/dev/null || true)"
+  fi
+
+  printf '\n%s\n' "${BOLD}hunt complete${RST} ${DIM}${dir}${RST}"
+  printf '%s\n' "${DIM}next: review nuclei.txt/xss.txt, then validate manually. No exploitation was attempted.${RST}"
+}
+
+# ── intel ────────────────────────────────────────────────────────────────────
+# ── defensive engines ────────────────────────────────────────────────────────
+expose() { "$(dirname "$(readlink -f "$0")")/pranto-expose" "$@"; }
+posture() { "$(dirname "$(readlink -f "$0")")/pranto-posture" "$@"; }
+sweep() { "$(dirname "$(readlink -f "$0")")/pranto-sweep" "$@"; }
+
+journal_tail() {
+  local n="${1:-12}"
+  printf '%s\n' "${BOLD}Recent security events${RST} ${DIM}(audit keys: identity, sudoers, cron, service, module-load, audit-tamper)${RST}"
+  if have ausearch; then
+    ausearch -if /var/log/audit/audit.log -m USER_LOGIN 2>/dev/null | tail -n "$n" || true
+  fi
+  journalctl -q --no-pager -n "$n" -p warning 2>/dev/null | sed 's/^/  /' || true
+}
+
+full_report() {
+  local miss
+  miss=$(catalog_rows | awk -F'\t' '{print $3}' | sort -u | while read -r b; do have "$b" || echo x; done | wc -l)
+  printf '%s\n' "${BOLD}${RED}PRANTO://SEC — machine report${RST} ${DIM}$(date '+%Y-%m-%d %H:%M')${RST}"
+  printf '  arsenal      %s%d tools · %s missing%s\n' "$RED" "$(catalog_rows | wc -l)" "$miss" "$RST"
+  if [ -s "${STATE}/exposure/last.json" ]; then
+    printf '  exposure     %s advisories · %s critical/high · %s known-exploited · max EPSS %s\n' \
+      "$(jq -r .total "${STATE}/exposure/last.json")" "$(jq -r .critical_high "${STATE}/exposure/last.json")" \
+      "$(jq -r .kev_hits "${STATE}/exposure/last.json")" "$(jq -r .max_epss "${STATE}/exposure/last.json")"
+  else
+    printf '  exposure     %snot run (pranto-arsenal expose)%s\n' "$DIM" "$RST"
+  fi
+  if [ -s "${STATE}/posture-last.json" ]; then
+    printf '  posture      %s/100 grade %s · %s failing controls\n' \
+      "$(jq -r .score "${STATE}/posture-last.json")" "$(jq -r .grade "${STATE}/posture-last.json")" \
+      "$(jq -r '.failures|length' "${STATE}/posture-last.json")"
+  else
+    printf '  posture      %snot run (pranto-arsenal posture)%s\n' "$DIM" "$RST"
+  fi
+  if [ -s "${STATE}/sweep-last.json" ]; then
+    printf '  sweep        %s high · %s medium · %s low\n' \
+      "$(jq -r .counts.high "${STATE}/sweep-last.json")" "$(jq -r .counts.medium "${STATE}/sweep-last.json")" \
+      "$(jq -r .counts.low "${STATE}/sweep-last.json")"
+  else
+    printf '  sweep        %snot run (pranto-arsenal sweep)%s\n' "$DIM" "$RST"
+  fi
+  if [ -s "${STATE}/validation-last.json" ]; then
+    printf '  detection    %s%% coverage (%s/%s techniques)\n' \
+      "$(jq -r .coverage "${STATE}/validation-last.json")" "$(jq -r .detected "${STATE}/validation-last.json")" \
+      "$(jq -r .total "${STATE}/validation-last.json")"
+  fi
+  printf '  intel        %s\n' "$( [ -s "${STATE}/intel/last-refresh" ] && cat "${STATE}/intel/last-refresh" || echo 'never refreshed' )"
+  printf '  KEV cache    %s entries\n' "$(jq -r '.cves|length' "${STATE}/intel/kev.json" 2>/dev/null || true)"
+  printf '\n'
+  journal_tail 8
+}
+
+intel_refresh() {
+  local dir="${STATE}/intel"; mkdir -p "$dir"
+  printf '%s\n' "${BOLD}Free, keyless threat feeds${RST}"
+  local feeds=(
+    "feodo|https://feodotracker.abuse.ch/downloads/ipblocklist.txt"
+    "spamhaus-drop|https://www.spamhaus.org/drop/drop.txt"
+    "cins|http://cinsscore.com/list/ci-badguys.txt"
+    "tor-exits|https://check.torproject.org/torbulkexitlist"
+  )
+  local f name url
+  for f in "${feeds[@]}"; do
+    name="${f%%|*}"; url="${f#*|}"
+    if curl -fsSL --retry 2 -m 60 -o "${dir}/${name}.txt" "$url" 2>/dev/null; then
+      printf '  %s%-15s%s %6d entries\n' "$RED" "$name" "$RST" "$(grep -cv '^#' "${dir}/${name}.txt" 2>/dev/null || true)"
+    else
+      printf '  %s%-15s%s feed unreachable\n' "$DIM" "$name" "$RST"
+    fi
+  done
+  date -Is > "${dir}/last-refresh"
+  printf '%s\n' "${DIM}Lookups only — nothing is auto-blocked, so this cannot break networking.${RST}"
+}
+
+refresh_attack() {
+  mkdir -p "$STATE"
+  printf '  %s\n' "refreshing MITRE ATT&CK index…"
+  if curl -fsSL --retry 2 -m 180 -o "${STATE}/enterprise-attack.json.tmp" \
+      https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack.json; then
+    jq -c '[ .objects[] | select(.type=="attack-pattern") | select(.revoked != true) | {
+      id: ([.external_references[]? | select(.source_name=="mitre-attack") | .external_id][0]),
+      name: .name,
+      tactics: ([.kill_chain_phases[]?.phase_name] | unique),
+      platforms: (.x_mitre_platforms // []),
+      description: ((.description // "") | gsub("\\s+";" ") | .[0:420]),
+      detection: ((.x_mitre_detection // "") | gsub("\\s+";" ") | .[0:260]),
+      url: ([.external_references[]? | select(.source_name=="mitre-attack") | .url][0])
+    } ] | map(select(.id != null)) | sort_by(.id)' \
+      "${STATE}/enterprise-attack.json.tmp" > "${TECH}.tmp" \
+      && mv "${TECH}.tmp" "$TECH" && mv "${STATE}/enterprise-attack.json.tmp" "${STATE}/enterprise-attack.json" \
+      && printf '  %s\n' "ATT&CK index: $(jq length "$TECH") techniques"
+  else
+    rm -f "${STATE}/enterprise-attack.json.tmp"
+    printf '  %sfailed (offline); keeping the existing index%s\n' "$DIM" "$RST"
+  fi
+}
+
+do_update() {
+  printf '%s\n' "${BOLD}Updating recon binaries, templates, exploits and ATT&CK${RST}"
+  "${CFG}/../omarchy/scripts/pranto-arsenal-update-tools.sh" || true
+  have searchsploit && searchsploit -u >/dev/null 2>&1 && echo "  searchsploit database updated"
+  refresh_attack
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+case "${1:-}" in
+  "") interactive ;;
+  list) list_tools ;;
+  check) check_tools ;;
+  attack) attack_browse ;;
+  attack-show) attack_show "${2:?technique id required}" ;;
+  validate) shift; sudo "$(dirname "$(readlink -f "$0")")/pranto-attack-validate" "$@" ;;
+  recon) shift; recon "${1:-}" ;;
+  hunt) shift; hunt "${1:-}" "${2:-}" ;;
+  intel) "$HOME/.local/bin/draxor-intel" refresh ;;
+  expose) shift; expose "$@" ;;
+  cve) shift; expose --cve "${1:?CVE id required}" ;;
+  posture) shift; posture "$@" ;;
+  sweep) shift; sweep "$@" ;;
+  report) full_report ;;
+  harden)
+    shift
+    if [ "${1:-status}" = apply ]; then
+      sudo bash "${CFG}/../omarchy/scripts/pranto-sec-harden.sh"
+      posture | sed -n '1,6p'
+    else
+      posture
+    fi
+    ;;
+  update) do_update ;;
+  scope)
+    shift
+    if [ "${1:-}" = check ]; then scope_allows "${2:?target}"; else show_scope; fi
+    ;;
+  gui) exec "$(dirname "$(readlink -f "$0")")/pranto-arsenal-gui" ;;
+  run) shift; row="$(catalog_rows | awk -F'\t' -v n="${1:?tool}" '$2==n')"; [ -n "$row" ] || die "unknown tool $1"; IFS=$'\t' read -r _ tname bin _ example _ <<<"$row"; run_tool "$tname" "$bin" "$example" ;;
+  help|-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command: $1 (try: pranto-arsenal help)" ;;
+esac

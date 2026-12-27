@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""PRANTO://SEC — host hardening scorecard.
+
+Read-only inspection of the controls that matter on a single-user Linux
+workstation: firewall, audit trail, kernel surface, disk encryption, boot chain,
+MAC, USB, SSH exposure and listening services. Every failed control comes with
+the exact command that fixes it; nothing is changed automatically here.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".local", "share", "pranto-arsenal")
+REPORT = os.path.join(STATE, "posture-last.json")
+RED = "\033[38;5;203m" if sys.stdout.isatty() else ""
+YEL = "\033[38;5;214m" if sys.stdout.isatty() else ""
+GRN = "\033[38;5;78m" if sys.stdout.isatty() else ""
+DIM = "\033[38;5;245m" if sys.stdout.isatty() else ""
+BOLD = "\033[1m" if sys.stdout.isatty() else ""
+RST = "\033[0m" if sys.stdout.isatty() else ""
+
+SYSCTLS = [
+    ("kernel.kptr_restrict", "2", "hide kernel pointers"),
+    ("kernel.dmesg_restrict", "1", "restrict dmesg to root"),
+    ("kernel.yama.ptrace_scope", "1", "limit ptrace to descendants"),
+    ("kernel.unprivileged_bpf_disabled", "1", "block unprivileged BPF"),
+    ("kernel.kexec_load_disabled", "1", "disable kexec"),
+    ("kernel.perf_event_paranoid", "3", "restrict perf events"),
+    ("kernel.randomize_va_space", "2", "full ASLR"),
+    ("fs.protected_hardlinks", "1", "protect hardlinks"),
+    ("fs.protected_symlinks", "1", "protect symlinks"),
+]
+
+
+def run(cmd: list[str], timeout: int = 15) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception:
+        return 127, ""
+
+
+def active(unit: str) -> bool:
+    return run(["systemctl", "is-active", unit])[0] == 0 and \
+        run(["systemctl", "is-active", unit])[1].strip() == "active"
+
+
+def enabled(unit: str) -> bool:
+    return run(["systemctl", "is-enabled", unit])[0] == 0
+
+
+def sysctl_value(key: str) -> str:
+    path = "/proc/sys/" + key.replace(".", "/")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except Exception:
+        return "?"
+
+
+def control(cid, label, weight, ok, detail, fix=""):
+    return {"id": cid, "label": label, "weight": weight, "ok": bool(ok),
+            "detail": detail, "fix": fix}
+
+
+def collect() -> list[dict]:
+    checks = []
+
+    fw_ok = active("ufw") and enabled("ufw")
+    try:
+        with open("/etc/default/ufw", encoding="utf-8") as fh:
+            drop = 'DEFAULT_INPUT_POLICY="DROP"' in fh.read()
+    except Exception:
+        drop = False
+    checks.append(control("firewall", "Firewall active, boot-enabled, default deny inbound", 12,
+                          fw_ok and drop,
+                          f"ufw {'active' if fw_ok else 'inactive'} · default {'DROP' if drop else 'ACCEPT'}",
+                          "sudo ufw default deny incoming && sudo ufw enable"))
+
+    checks.append(control("fail2ban", "Intrusion ban daemon", 5, active("fail2ban"),
+                          "fail2ban active" if active("fail2ban") else "fail2ban inactive",
+                          "sudo systemctl enable --now fail2ban"))
+
+    rules = glob.glob("/etc/audit/rules.d/*.rules")
+    size = sum(os.path.getsize(p) for p in rules) if rules else 0
+    checks.append(control("auditd", "Kernel audit daemon", 6, active("auditd"),
+                          "auditd active" if active("auditd") else "auditd inactive",
+                          "sudo systemctl enable --now auditd"))
+    checks.append(control("audit-rules", "Audit rules for identity, sudo and discovery", 6,
+                          len(rules) >= 2 and size > 300,
+                          f"{len(rules)} rule files, {size} bytes",
+                          "sudo bash ~/.config/omarchy/scripts/pranto-sec-harden.sh"))
+
+    for key, want, desc in SYSCTLS:
+        have = sysctl_value(key)
+        checks.append(control(f"sysctl:{key}", desc, 2, have == want, f"{key} = {have} (want {want})",
+                              "sudo bash ~/.config/omarchy/scripts/pranto-sec-harden.sh"))
+
+    try:
+        lsblk = run(["lsblk", "-o", "FSTYPE"])[1]
+        encrypted = "crypto_LUKS" in lsblk
+    except Exception:
+        encrypted = False
+    checks.append(control("luks", "Root filesystem on encrypted volume", 12, encrypted,
+                          "LUKS volume present" if encrypted else "no crypto_LUKS device",
+                          "reinstall with encryption — do not attempt in place"))
+
+    sb = run(["bootctl", "status"])[1]
+    sb_ok = bool(re.search(r"Secure Boot:\s*enabled", sb))
+    checks.append(control("secureboot", "Secure Boot enabled and enforcing", 12, sb_ok,
+                          "Secure Boot enabled" if sb_ok else "Secure Boot disabled in firmware",
+                          "sbctl status && sbctl enroll-keys --microsoft (see README)"))
+
+    lsm = ""
+    try:
+        with open("/sys/kernel/security/lsm", encoding="utf-8") as fh:
+            lsm = fh.read().strip()
+    except Exception:
+        pass
+    checks.append(control("apparmor", "AppArmor mandatory access control", 7, "apparmor" in lsm.split(","),
+                          f"LSMs: {lsm or 'unknown'}",
+                          "add lsm=landlock,lockdown,yama,apparmor,bpf to the kernel cmdline"))
+
+    checks.append(control("usbguard", "USB device authorisation (USBGuard)", 5, active("usbguard"),
+                          "usbguard active" if active("usbguard") else "usbguard installed, not enforcing",
+                          "sudo usbguard generate-policy > /etc/usbguard/rules.conf (review first)"))
+
+    ssh_enabled = enabled("sshd") or enabled("sshd.socket")
+    if ssh_enabled:
+        try:
+            cfg = open("/etc/ssh/sshd_config", encoding="utf-8").read()
+        except Exception:
+            cfg = ""
+        hardened = re.search(r"^\s*PasswordAuthentication\s+no", cfg, re.M) is not None
+        checks.append(control("ssh", "SSH server off or key-only", 5, hardened,
+                              "sshd enabled with password auth" if not hardened else "sshd key-only",
+                              "sudo systemctl disable --now sshd, or set PasswordAuthentication no"))
+    else:
+        checks.append(control("ssh", "SSH server off or key-only", 5, True, "no sshd service enabled", ""))
+
+    exposed = set()
+    rc, out = run(["ss", "-H", "-lntu"])
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        local = parts[4]
+        addr, _, port = local.rpartition(":")
+        addr = addr.strip("[]")
+        if addr in ("127.0.0.1", "::1", "127.0.0.53", "127.0.0.54", "localaddress"):
+            continue
+        if port in ("5353", "53"):
+            continue
+        exposed.add(port)
+    checks.append(control("listeners", "No unexpected services exposed to the LAN", 5,
+                          not exposed, "unexpected listeners: " + (",".join(sorted(exposed)) or "none"),
+                          "sudo ss -lntup  # identify and disable what you do not need"))
+
+    integrity = active("omarchy-security-watch") or run(
+        ["systemctl", "--user", "is-active", "omarchy-security-integrity.timer"])[1].strip() == "active"
+    checks.append(control("integrity", "File-integrity / config watcher running", 4, integrity,
+                          "integrity watcher active" if integrity else "integrity watcher inactive",
+                          "systemctl --user enable --now omarchy-security-integrity.timer"))
+
+    try:
+        lockdown = open("/sys/kernel/security/lockdown", encoding="utf-8").read()
+    except Exception:
+        lockdown = ""
+    locked = "[integrity]" in lockdown or "[confidentiality]" in lockdown
+    checks.append(control("lockdown", "Kernel lockdown (integrity or confidentiality)", 3, locked,
+                          lockdown.strip() or "lockdown interface unavailable",
+                          "add lockdown=integrity to the kernel cmdline"))
+    return checks
+
+
+def grade(score: int) -> str:
+    return "A" if score >= 90 else "B" if score >= 80 else "C" if score >= 65 else "D" if score >= 50 else "F"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="host hardening scorecard")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    checks = collect()
+    total = sum(c["weight"] for c in checks)
+    earned = sum(c["weight"] for c in checks if c["ok"])
+    score = round(earned * 100 / total) if total else 0
+    data = {
+        "generated": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "score": score, "grade": grade(score), "earned": earned, "total": total,
+        "controls": checks,
+        "failures": [c for c in checks if not c["ok"]],
+    }
+    os.makedirs(STATE, exist_ok=True)
+    tmp = REPORT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(tmp, REPORT)
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    print(f"{RED}{BOLD}PRANTO://SEC · HOST POSTURE{RST}")
+    print(f"{DIM}{data['generated']} · read-only scorecard{RST}\n")
+    color = GRN if score >= 80 else YEL if score >= 60 else RED
+    print(f"  score {color}{BOLD}{score}/100{RST}   grade {color}{BOLD}{grade(score)}{RST}   "
+          f"{DIM}{earned}/{total} weighted points{RST}\n")
+    for c in checks:
+        mark = f"{GRN}PASS{RST}" if c["ok"] else f"{RED}FAIL{RST}"
+        print(f"  {mark}  {c['label']:<58} {c['detail']}")
+    failed = sorted(data["failures"], key=lambda c: -c["weight"])
+    if failed:
+        print(f"\n{BOLD}Priority fixes{RST}")
+        for c in failed:
+            print(f"  {RED}▸{RST} {c['label']} {DIM}(+{c['weight']}){RST}")
+            if c["fix"]:
+                print(f"      {DIM}{c['fix']}{RST}")
+    print(f"\n{DIM}report: {REPORT}  ·  apply the safe kernel/firewall set: pranto-arsenal harden apply{RST}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

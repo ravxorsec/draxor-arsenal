@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# DRAXOR — legacy `pranto` entry point (prefer `draxor`).
+#   pranto                 arsenal console (legacy)
+#   pranto red [--execute] WARROOM
+#   pranto blue            AEGIS
+#   pranto down            stand down
+#   pranto status          mode / threat / MCP
+#   pranto brief           current operational brief
+#   pranto mcp ...         MCP control plane
+#   pranto security        interactive security controls
+#   pranto gui             graphical console
+#   pranto <anything else> passed to pranto-arsenal
+set -uo pipefail
+BIN="$HOME/.local/bin"
+case "${1:-}" in
+  red)    shift; exec "$BIN/pranto-apex" mode red "$@" ;;
+  blue)   exec "$BIN/pranto-apex" mode blue ;;
+  down|standdown) exec "$BIN/pranto-apex" mode standdown ;;
+  status) shift; exec "$BIN/pranto-apex" status "$@" ;;
+  brief)  exec "$BIN/pranto-apex" brief ;;
+  mcp)    shift; exec "$BIN/pranto-apex" mcp "$@" ;;
+  security|controls) exec "$BIN/pranto-security-menu" ;;
+  agents) exec "$BIN/draxor-agents" ;;
+  rf)     shift; exec "$BIN/draxor-rf" "$@" ;;
+  payload) shift; exec "$BIN/draxor-payload" "$@" ;;
+  ledger) shift; exec "$BIN/draxor-ledger" "$@" ;;
+  gui)    exec "$BIN/pranto-arsenal-gui" ;;
+  warroom|aegis|standby|status|brief|mcp) exec "$BIN/draxor" "$@" ;;
+  "")     exec "$BIN/pranto-arsenal" ;;
+  *)      exec "$BIN/pranto-arsenal" "$@" ;;
+esac

@@ -1,0 +1,7 @@
+[Unit]
+Description=PRANTO//APEX configuration integrity check
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pranto-integrity check --notify
+Nice=10
