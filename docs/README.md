@@ -135,7 +135,7 @@ The chain proves what ran and when. It is evidence, not anti-forensics.
 
 - Root helper `/usr/local/sbin/pranto-security-ctl` behind a narrow sudo rule.
 - USBGuard arms with a 120-second rollback until confirmed.
-- User baseline `pranto-integrity` (52 files) plus root manifest.
+- User baseline `pranto-integrity` (55 files) plus root manifest.
 - Timers: intel refresh twice daily (06:30 and 18:30), exposure, sweep,
   posture, integrity (daily 08:10, plus 5 minutes after boot).
 - Security Watch user service and desktop notifications on high findings.

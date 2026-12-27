@@ -33,6 +33,8 @@ check "autostart entry valid" desktop-file-validate \
   "$REPO"/systemd/draxor-command-center.desktop
 check "icon is a PNG" bash -c "file '$REPO/icon/pranto-arsenal.png' | grep -q 'PNG image data'"
 check "tools catalog has 80+ entries" test "$(grep -cvE '^[[:space:]]*(#|$)' "$REPO/config/tools.tsv")" -ge 80
+missing=$(awk -F'\t' '!/^#/ && NF>=6 {print $3}' "$REPO/config/tools.tsv" | sort -u | while read -r b; do command -v "$b" >/dev/null 2>&1 || echo x; done | wc -l)
+check "all catalogued binaries installed" test "$missing" -eq 0
 check "no api.env secret committed" test ! -e "$REPO/config/api.env"
 check "audit rules file present" test -s "$REPO/config/audit/60-pranto-attack.rules"
 check "payload generator stays lab-gated" grep -q -- '--lab' "$REPO/bin/draxor-payload"

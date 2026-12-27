@@ -234,8 +234,14 @@ def sweep_listeners(findings):
 
 def sweep_suid(findings):
     count = 0
+    # Container image layers store their own /usr/bin files with SUID bits;
+    # they are not executable on the host, so do not report them.
+    container_prefix = os.path.join(HOME, ".local", "share", "containers", "storage")
     for root, dirs, files in os.walk(HOME):
         dirs[:] = [d for d in dirs if d not in (".cache", ".git", "node_modules", "nuclei-templates")]
+        if os.path.abspath(root) == container_prefix or os.path.abspath(root).startswith(container_prefix + os.sep):
+            dirs[:] = []
+            continue
         for name in files:
             path = os.path.join(root, name)
             try:
@@ -325,11 +331,35 @@ def sweep_yara(findings):
     # Chromium dictionaries); scanning them only produces false positives.
     skip_prefixes = ("/tmp/node-compile-cache", "/tmp/.org.chromium",
                      "/tmp/systemd-private-", "/tmp/.X11-unix", "/tmp/.ICE-unix")
+    script_ext = (".sh", ".bash", ".zsh", ".py", ".pl", ".rb", ".js", ".mjs",
+                  ".ps1", ".bat", ".cmd", ".vbs", ".php", ".lua")
+
+    def downloads_candidate(path):
+        # Downloads holds documents (CVs, notes, prompts) that describe attacks.
+        # Scan only executables or scripts there, not plain documents.
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        if st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+            return True
+        if path.lower().endswith(script_ext):
+            return True
+        try:
+            with open(path, "rb") as fh:
+                return fh.read(2) == b"#!"
+        except OSError:
+            return False
+
     files = []
     for target in targets:
         _rc, listing = run(["find", target, "-type", "f", "-size", "-10M", "-print0"], timeout=60)
-        files += [f for f in listing.split("\0")
-                  if f and os.path.isfile(f) and not f.startswith(skip_prefixes)]
+        for f in listing.split("\0"):
+            if not f or not os.path.isfile(f) or f.startswith(skip_prefixes):
+                continue
+            if os.path.abspath(f).startswith(os.path.join(HOME, "Downloads") + os.sep) and not downloads_candidate(f):
+                continue
+            files.append(f)
     hits = 0
     # yara's CLI takes exactly one scan target per invocation, so scan per file.
     # Bound the work so a full Downloads folder cannot stall the sweep.
